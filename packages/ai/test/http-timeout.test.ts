@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, Redacted, Stream } from "effect"
 import * as TestClock from "effect/testing/TestClock"
-import { ai, AIClient, type AIError, Media } from "../src/effect.js"
+import { AI, ai, type AIError, Media, Message } from "../src/effect.js"
 import { Realtime } from "../src/experimental.js"
 import { LLMClient, mergeTransport, RequestExecutor } from "../src/route.js"
 import { AssemblyAI, BytePlus, OpenAI } from "../src/providers.js"
@@ -16,7 +16,7 @@ const video = BytePlus.configure({ baseURL: "https://api.byteplus.test/v3", apiK
 const SSE = { headers: { "content-type": "text/event-stream" } }
 
 const silentServer = dynamicResponse(() => Effect.never)
-const silentClients = AIClient.layerWith(RequestExecutor.layer.pipe(Layer.provide(handlerLayer(() => Effect.never))))
+const silentClients = AI.layerWith(RequestExecutor.layer.pipe(Layer.provide(handlerLayer(() => Effect.never))))
 
 const slowHeadersServer = dynamicResponse((input) =>
   Effect.sleep("10 minutes").pipe(
@@ -111,7 +111,7 @@ describe("HTTP transport timeouts", () => {
       yield* TestClock.adjust("10 minutes")
       const response = yield* Fiber.join(fiber)
 
-      expect(response.text).toBe("Hi")
+      expect(Message.text(response.message)).toBe("Hi")
     }),
   )
 
@@ -127,7 +127,7 @@ describe("HTTP transport timeouts", () => {
       server.resume()
       const response = yield* Fiber.join(fiber)
 
-      expect(response.text).toBe("Hi")
+      expect(Message.text(response.message)).toBe("Hi")
     }),
   )
 
@@ -199,8 +199,10 @@ describe("HTTP transport timeouts", () => {
 
       // Every callable method on `ai` must be listed here (as a provider call or a local helper), so a new method
       // cannot ship without timeout coverage.
-      const calls: Record<string, Effect.Effect<unknown, AIError, AIClient.Services>> = {
+      const calls: Record<string, Effect.Effect<unknown, AIError, AI.Services>> = {
         generate: ai.generate(chat),
+        text: ai.text(chat),
+        object: ai.object({ ...chat, schema: { type: "object" } }),
         stream: drain(ai.stream(chat)),
         loop: drain(ai.loop(chat)),
         compact: ai.compact(ai.request({ model: timedOpenAI.responses("gpt-5"), prompt: "Hello" })),
@@ -261,7 +263,7 @@ describe("HTTP transport timeouts", () => {
         })
       expect(listMethods(ai).toSorted()).toEqual([...Object.keys(calls), ...local].toSorted())
 
-      const check = (effect: Effect.Effect<unknown, AIError, AIClient.Services>) =>
+      const check = (effect: Effect.Effect<unknown, AIError, AI.Services>) =>
         Effect.gen(function* () {
           const fiber = yield* effect.pipe(
             Effect.provide(silentClients),

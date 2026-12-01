@@ -1,7 +1,7 @@
 import { Config, Effect, Formatter, Schema, Stream } from "effect"
 import { HttpClientResponse } from "effect/http"
 import { NodeFileSystem } from "@effect/platform-node"
-import { ai, AIClient, Media, Message, ProviderID, ToolRuntime } from "@opencode/ai/effect"
+import { AI, ai, Media, Message, ProviderID, ToolRuntime } from "@opencode/ai/effect"
 import { tool } from "@opencode/ai/effect"
 import { Route, Auth, Endpoint, Framing, Protocol, RequestExecutor } from "@opencode/ai/route"
 import { OpenAI } from "@opencode/ai/providers"
@@ -59,13 +59,13 @@ const request = ai.request({
   affinity: "tutorial-joke",
 })
 
-// 3. `generate` sends the request and collects the event stream into one
-// response object. `response.text` is the collected text output.
+// 3. `generate` sends the request and folds the event stream into one result:
+// the assistant `message`, `usage` and `finish`. `ai.text` returns just the text.
 const generateOnce = Effect.gen(function* () {
   const response = yield* ai.generate(request)
 
   console.log("\n== generate ==")
-  console.log("generated text:", response.text)
+  console.log("generated text:", Message.text(response.message))
   console.log("usage", Formatter.formatJson(response.usage, { space: 2 }))
 })
 
@@ -235,7 +235,7 @@ const fakeExecutor = RequestExecutor.middleware((request) =>
 const generateFake = Effect.gen(function* () {
   const response = yield* ai.generate({ model: FakeEcho.configure().model("echo-1"), prompt: "Say hello." })
   console.log("\n== fake provider ==")
-  console.log("generated text:", response.text)
+  console.log("generated text:", Message.text(response.message))
 })
 
 // 8. Image generation uses the same facade and the same request/generate shape.
@@ -258,10 +258,10 @@ const generateImage = Effect.gen(function* () {
 })
 
 // Provide every modality client and the HTTP request executor once with
-// `AIClient.layer`; `AIClient.layerWith(executor)` swaps the executor, as the
+// `AI.fetchLayer`; `AI.layerWith(executor)` swaps the executor, as the
 // fake example does. One example runs at a time so the tutorial does not spend
 // tokens on every path.
-const examples: Record<string, Effect.Effect<void, unknown, AIClient.Services>> = {
+const examples: Record<string, Effect.Effect<void, unknown, AI.Services>> = {
   generate: generateOnce,
   stream: streamText,
   tools: streamWithTools,
@@ -277,6 +277,4 @@ const name = process.argv[2] ?? "tools"
 if (!Object.hasOwn(examples, name))
   throw new Error(`Unknown example ${name}; pick one of ${Object.keys(examples).join(", ")}`)
 
-Effect.runPromise(
-  examples[name].pipe(Effect.provide(name === "fake" ? AIClient.layerWith(fakeExecutor) : AIClient.layer)),
-)
+Effect.runPromise(examples[name].pipe(Effect.provide(name === "fake" ? AI.layerWith(fakeExecutor) : AI.fetchLayer)))

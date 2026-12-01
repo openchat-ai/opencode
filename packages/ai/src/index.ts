@@ -1,6 +1,6 @@
 import { Cause, Context, Effect, Exit, Layer, ManagedRuntime, Option, Result, Schema, Stream } from "effect"
 import { HttpBody, HttpClientRequest, HttpClientResponse } from "effect/http"
-import { AIClient } from "./ai-client.js"
+import { AI } from "./ai.js"
 import { Decision, type DecisionModel, type DecisionQuestions, type DecisionRequestInput } from "./decision.js"
 import { Embedding, type EmbeddingModel, type EmbeddingRequestInput } from "./embedding.js"
 import type { AwaitOptions, Event, Generation, Snapshot } from "./generation.js"
@@ -19,10 +19,10 @@ import {
   AIError,
   InvalidRequestError,
   LanguageModel,
+  type TextResponse,
   type CompactionCheckpointResponse,
   type CompactionResponse,
   type LLMEvent,
-  type LLMResponse,
 } from "./schema/index.js"
 import type {
   LoopObjectEvent,
@@ -41,7 +41,15 @@ import {
   type TranscriptionRequestInput,
 } from "./transcription.js"
 import { ToolFailure, build } from "./tool.js"
-import type { NoExecute, ToolExecuteContext, ToolInput, ToolInputType, ToolOptions, ToolSchema } from "./tool.js"
+import type {
+  NoExecute,
+  ToolExecuteContext,
+  ToolInput,
+  ToolInputType,
+  ToolOptions,
+  ToolOutputSchema,
+  ToolOutputValue,
+} from "./tool.js"
 import { fileMediaType } from "./utils/media-type.js"
 import { Video, type VideoModel, type VideoRequest, type VideoRequestInput } from "./video.js"
 
@@ -76,7 +84,7 @@ export type AssetRunOptions = Omit<RunOptions, "middleware">
 /** Options of an Effect API call, with its Effect-typed `http` middleware replaced by `RunOptions.middleware`. */
 type PromiseOptions<Options> = Options extends unknown ? Omit<Options, "http"> & RunOptions : never
 
-export type Services = AIClient.Services
+export type Services = AI.Services
 
 /**
  * Promise view of a `Generation`. Its fields are a snapshot taken when the handle was created; `refresh()` resolves to a
@@ -111,7 +119,7 @@ const abortEffect = (signal: AbortSignal | undefined) =>
       })
 
 export const make = (options: Options = {}) => {
-  const runtime = ManagedRuntime.make(AIClient.layerWith(options.layer ?? RequestExecutor.fetchLayer))
+  const runtime = ManagedRuntime.make(AI.layerWith(options.layer ?? RequestExecutor.fetchLayer))
 
   /** Run any package Effect (for example `ai.compact(...)` from `@opencode/ai/effect`) inside this runtime. */
   const run = <A, E>(effect: Effect.Effect<A, E, Services>, options?: RunOptions) =>
@@ -139,7 +147,7 @@ export const make = (options: Options = {}) => {
   function generate<const Model extends LanguageModel>(
     input: LLMRequestInput<Model>,
     options?: PromiseOptions<StreamOptions>,
-  ): Promise<LLMResponse>
+  ): Promise<TextResponse>
   // `run` and `iterate` apply `middleware` around the whole call, so the LLM call gets none of its own.
   function generate(
     input: LLMRequestInput & { readonly schema?: OutputSchema },
@@ -255,6 +263,14 @@ export const make = (options: Options = {}) => {
     },
     request: LLM.request,
     generate,
+    /** Run one model call and return the text of its answer. */
+    text: <const Model extends LanguageModel>(input: LLMRequestInput<Model>, options?: PromiseOptions<StreamOptions>) =>
+      run(LLM.text(input, { ...options, http: undefined }), options),
+    /** Run one model call that must answer with `schema`, and return the decoded value. */
+    object: <const Model extends LanguageModel, S extends OutputSchema>(
+      input: LLMRequestInput<Model> & { readonly schema: S },
+      options?: PromiseOptions<StreamOptions>,
+    ): Promise<OutputType<S>> => run(LLM.object(input, { ...options, http: undefined }), options),
     stream,
     /** Stream model calls, running their tool calls, until the model stops calling tools or `until` is true. */
     loop,
@@ -404,8 +420,8 @@ const fileError = (message: string, cause: unknown) =>
 /** `tool` from `@opencode/ai/effect`, with an `execute` that returns a value or a Promise and throws to fail. */
 export const tool = <
   Input extends ToolInput = typeof Schema.Unknown,
-  Success extends ToolSchema<any> = typeof Schema.Unknown,
-  Result extends Schema.Schema.Type<Success> | PromiseLike<Schema.Schema.Type<Success>> | NoExecute = NoExecute,
+  Success extends ToolOutputSchema = typeof Schema.Unknown,
+  Result extends ToolOutputValue<Success> | PromiseLike<ToolOutputValue<Success>> | NoExecute = NoExecute,
 >(
   config: ToolOptions<
     Input,
