@@ -1,6 +1,7 @@
 import { Cause, Context, Effect, Exit, Schema } from "effect"
+import { diagnostic } from "./diagnostic.js"
 import type { Extension } from "./extension.js"
-import { parse, scanProgram, scanTools } from "./scan.js"
+import { scanProgram, scanTools } from "./scan.js"
 import { hooked, type Services, type ToolDescription, ToolRuntime } from "./tool-runtime.js"
 import type { Tools } from "./tools.js"
 import {
@@ -18,8 +19,21 @@ import {
 
 export const SuspendError: typeof Language.SuspendError = Language.SuspendError
 export type SuspendError = Language.SuspendError
-export { formatLocation, fromBytes, parse, scanProgram, scanTools, SnapshotError, toBytes }
+export { formatLocation, fromBytes, scanProgram, scanTools, SnapshotError, toBytes }
 export type { Snapshot, SnapshotHeader }
+
+/** A program parsed and compiled by `compile`, which `execute` and `program` run as they would its source. */
+export type Script = Language.Script
+
+const compiler = Language.make()
+
+/** Compiles a program without running it, or gives the `Diagnostic` a run of it would fail with first. */
+export const compile = (
+  code: string,
+): { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic } => {
+  const compiled = compiler.compile(code)
+  return compiled.ok ? compiled : { ok: false, error: diagnostic(compiled.error) }
+}
 
 /** A tool call admitted during an execution. */
 export type {
@@ -177,13 +191,13 @@ export type Outcome = Result | Suspended
 export type Runtime<R = never> = {
   readonly catalog: ReadonlyArray<ToolDescription>
   readonly execute: (
-    code: string,
+    code: string | Script,
     bindings?: Readonly<Record<string, DataValue>>,
     options?: RunOptions,
   ) => Effect.Effect<Result, never, R>
   /** A program ready to run once; nothing runs until `program.run()`. */
   readonly program: (
-    code: string,
+    code: string | Script,
     bindings?: Readonly<Record<string, DataValue>>,
     options?: ProgramOptions,
   ) => Program<R>
@@ -284,7 +298,7 @@ export function make<
     runtimes.set(key, made)
     return made
   }
-  const program = (code: string, bindings?: Readonly<Record<string, DataValue>>, programOptions?: ProgramOptions) =>
+  const program: Runtime<R>["program"] = (code, bindings, programOptions) =>
     reported(runtimeFor(programOptions?.extensions).program(code, { bindings, runId: programOptions?.runId }))
   return {
     get catalog() {
@@ -548,9 +562,10 @@ const isHostWork = (value: unknown): value is HostWork => {
   return work.constructor?.name === "HostWork" && typeof work.start === "function"
 }
 
-// A language program whose outcomes report the run's tool calls in place of its metadata.
+// A language program whose outcomes report the run's tool calls in place of its metadata, in a scope so extension
+// finalizers always run when the program finishes, throws, times out, suspends, or is interrupted.
 const reported = <R, E>(program: Language.Program<R, E>): Program<R, E> => ({
-  run: () => Effect.map(program.run(), outcome),
+  run: () => Effect.map(program.run(), outcome).pipe(Effect.scoped),
   suspend: (options) => Effect.map(program.suspend(options), outcome),
 })
 
@@ -558,5 +573,8 @@ const reported = <R, E>(program: Language.Program<R, E>): Program<R, E> => ({
 const outcome = (ended: Language.Outcome): Outcome => {
   if (ended.ok === "suspended") return ended
   const { metadata, ...result } = ended
-  return { ...result, toolCalls: ToolRuntime.toolCalls(metadata) } as Result
+  const toolCalls = ToolRuntime.toolCalls(metadata)
+  if (!result.ok) return { ...result, error: diagnostic(result.error), toolCalls }
+  const { warnings, ...value } = result
+  return { ...value, ...(warnings && { warnings: warnings.map(diagnostic) }), toolCalls }
 }
