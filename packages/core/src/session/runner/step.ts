@@ -5,9 +5,10 @@ import {
   AIError,
   ContentPolicyError,
   InvalidProviderOutputError,
-  isContextOverflow,
+  type LLMRequest,
   type ToolCall,
 } from "@opencode/ai/effect"
+import { Api } from "@opencode/ai/internal"
 import type { Agent } from "@opencode/schema/agent"
 import { Cause, Clock, Data, Deferred, Effect, Exit, Fiber, Option, Stream } from "effect"
 import { SessionError } from "@opencode/schema/session-error"
@@ -37,6 +38,7 @@ export type Outcome = Data.TaggedEnum<{
   }
   RecoverFull: {}
   Compacted: {}
+  RequireSignature: {}
   OutputLimit: { readonly needsContinuation: boolean }
 }>
 export const Outcome = Data.taggedEnum<Outcome>()
@@ -66,6 +68,8 @@ interface Input {
   readonly endsTurnTool?: string
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
   readonly recoverOverflow: Effect.Effect<boolean>
+  /** Records that the route rejects empty thinking signatures, so the retry drops unsigned thinking. */
+  readonly recoverSignature: Effect.Effect<boolean>
 }
 
 const TOOLS_INTERRUPTED = { type: "aborted", message: "Tool execution interrupted" } as const
@@ -94,12 +98,13 @@ export const make = Effect.gen(function* () {
       "gen_ai.agent.name": input.agent,
       ...(input.retryAttempt === undefined ? {} : { "opencode.retry.attempt": input.retryAttempt }),
     })
+    const providerMetadataKey = Api.record(input.model.model.api).metadataKey ?? input.model.model.provider
     const publisher = createStreamEventPublisher(bus, {
       sessionID: input.sessionID,
       assistantMessageID: input.assistantMessageID,
       agent: input.agent,
       model: input.model.ref,
-      providerMetadataKey: input.model.model.route.providerMetadataKey ?? input.model.model.provider,
+      providerMetadataKey,
       pendingSnapshot: Fiber.join(pendingStartSnapshot),
       started,
     })
@@ -226,7 +231,8 @@ export const make = Effect.gen(function* () {
 
         if (
           !publisher.record().outputStarted &&
-          isContextOverflow(streamFailure) &&
+          streamFailure instanceof AIError &&
+          streamFailure.details.kind === "context-overflow" &&
           (yield* restore(input.recoverOverflow))
         ) {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
@@ -235,6 +241,21 @@ export const make = Effect.gen(function* () {
             message: streamFailure?.message,
           })
           return Outcome.Compacted()
+        }
+
+        if (
+          !publisher.record().outputStarted &&
+          streamFailure instanceof AIError &&
+          streamFailure.details.kind === "invalid-reasoning" &&
+          sendsEmptySignature(input.prepared.request, providerMetadataKey) &&
+          (yield* restore(input.recoverSignature))
+        ) {
+          yield* Effect.logWarning("provider rejected thinking with an empty signature; requiring signatures", {
+            sessionID: input.sessionID,
+            provider: input.model.ref.providerID,
+            model: input.model.ref.id,
+          })
+          return Outcome.RequireSignature()
         }
 
         const recorded = publisher.record()
@@ -282,13 +303,12 @@ export const make = Effect.gen(function* () {
         )
           return Outcome.RecoverFull()
         const retry =
-          llmFailure && llmError && !isContextOverflow(llmFailure)
+          llmFailure && llmError && llmFailure.details.kind !== "context-overflow"
             ? yield* restore(
                 input.retry(
                   llmFailure,
                   llmError,
-                  SessionRunnerRetry.isRetryable(llmFailure) ||
-                    (recorded.outputStarted && isInterruptedStream(llmFailure)),
+                  llmFailure.isRetryable || (recorded.outputStarted && isInterruptedStream(llmFailure)),
                 ),
               )
             : undefined
@@ -378,6 +398,18 @@ export const make = Effect.gen(function* () {
 
   return { attempt }
 })
+
+// Thinking the route streamed with an empty signature goes back the same way unless config requires signatures.
+const sendsEmptySignature = (request: LLMRequest, key: string) =>
+  request.model.compatibility?.requireSignature === undefined &&
+  request.messages.some(
+    (message) =>
+      message.role === "assistant" &&
+      message.content.some(
+        (part) =>
+          part.type === "reasoning" && part.text.trim() !== "" && part.providerMetadata?.[key]?.signature === "",
+      ),
+  )
 
 const isInterruptedStream = (failure: AIError) => {
   if (failure.reason._tag === "InvalidProviderOutput") return failure.reason.classification === "incomplete-stream"

@@ -20,7 +20,7 @@ import {
 } from "@opencode/ai/effect"
 import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "@opencode/ai/internal/protocols"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
-import { RequestExecutor } from "@opencode/ai/internal"
+import { classifyProviderFailure, RequestExecutor } from "@opencode/ai/internal"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Database } from "@opencode/core/database/database"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -142,9 +142,13 @@ const testLLM = Layer.unwrap(
 type ModelLimit = { readonly context: number; readonly input?: number; readonly output: number }
 const defaultModelLimit = { context: 200_000, output: 32_000 }
 const modelLimits = new Map<string, ModelLimit>()
-const testModel = (id: string, limit: ModelLimit = defaultModelLimit) => {
+const testModel = (id: string, limit: ModelLimit = defaultModelLimit): LanguageModel => {
   modelLimits.set(id, limit)
-  return LanguageModel.make({ id, provider: "fake", route: OpenAIChat.route })
+  return LanguageModel.make({
+    id,
+    provider: "fake",
+    api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+  })
 }
 const model = testModel("fake-model")
 const defaultSystem = SessionSystemPrompt.make([])
@@ -2293,7 +2297,11 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("uses the selected model family prompt when the agent does not override it", function* (s) {
-    s.currentModel = LanguageModel.make({ id: "gpt-5", provider: "openai", route: OpenAIChat.route })
+    s.currentModel = LanguageModel.make({
+      id: "gpt-5",
+      provider: "openai",
+      api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+    })
     yield* s.admit("First")
 
     yield* s.llm.push(TestLLM.text("Done", "text-provider-prompt"))
@@ -2307,7 +2315,11 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("uses the selected model family prompt when the agent system override is empty", function* (s) {
-    s.currentModel = LanguageModel.make({ id: "gpt-5", provider: "openai", route: OpenAIChat.route })
+    s.currentModel = LanguageModel.make({
+      id: "gpt-5",
+      provider: "openai",
+      api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+    })
     const agent = yield* Agent.Service
     yield* agent.transform((editor) =>
       editor.update(Agent.ID.make("build"), (agent) => {
@@ -2621,7 +2633,11 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("records a same-model effort switch as a cache-preserving effort update", function* (s) {
-    s.currentModel = LanguageModel.make({ id: "claude-opus-5", provider: "anthropic", route: AnthropicMessages.route })
+    s.currentModel = LanguageModel.make({
+      id: "claude-opus-5",
+      provider: "anthropic",
+      api: AnthropicMessages.api.with({ baseURL: "https://api.anthropic.com/v1", metadataKey: "anthropic" }),
+    })
     const model = { id: ID.make("claude-opus-5"), providerID: Provider.ID.make("anthropic") }
     yield* s.bus.publish(SessionEvent.ModelSelected, {
       sessionID,
@@ -2700,12 +2716,12 @@ describe("SessionRunnerLLM", () => {
 
     yield* register("alpha", 12)
     yield* s.runPrompt("First")
-    expect(catalogOf(s.requests.at(-1))).toContain(`- alpha (12 tools)\n${signature("alpha", 0)}`)
+    expect(catalogOf(s.requests.at(-1))).toContain("- alpha (12 tools, none shown)")
 
     const beta = yield* register("beta", 1)
     yield* s.runPrompt("Second")
     expect(updates(s.requests.at(-1))).toEqual([
-      `The Code Mode tool catalog has changed.\n\nNew tools are available:\n- beta (1 tool)\n${signature("beta", 0)}`,
+      "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- beta (1 tool, none shown)",
     ])
     // The next step rebuilds the same catalog and has nothing to say.
     yield* s.runPrompt("Again")
@@ -2728,7 +2744,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.session.compact({ sessionID })
     yield* s.resume
     const latest = yield* s.runPrompt("Fifth")
-    expect(catalogOf(s.requests.at(-1))).toContain(signature("alpha", 12))
+    expect(catalogOf(s.requests.at(-1))).toContain("- alpha (13 tools, none shown)")
     expect(catalogOf(s.requests.at(-1))).not.toContain("- beta")
     expect(updates(s.requests.at(-1))).toEqual([])
 
@@ -2736,7 +2752,7 @@ describe("SessionRunnerLLM", () => {
     const forked = yield* s.session.fork({ sessionID, before: latest.id })
     yield* s.session.prompt({ sessionID: forked.id, text: "Forked", resume: false })
     yield* s.session.resume(forked.id)
-    expect(catalogOf(s.requests.at(-1))).toContain(signature("alpha", 12))
+    expect(catalogOf(s.requests.at(-1))).toContain("- alpha (13 tools, none shown)")
     expect(updates(s.requests.at(-1))).toEqual([])
   })
 
@@ -3123,9 +3139,13 @@ describe("SessionRunnerLLM", () => {
     })
   })
 
-  for (const route of [OpenAIChat.route, OpenAIResponses.route, AnthropicMessages.route]) {
+  for (const api of [
+    OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1" }),
+    OpenAIResponses.api.with({ baseURL: "https://api.openai.com/v1" }),
+    AnthropicMessages.api.with({ baseURL: "https://api.anthropic.com/v1" }),
+  ]) {
     for (const reason of ["manual", "auto"] as const) {
-      scenario(`preserves the session request prefix during ${reason} compaction (${route.id})`, function* (s) {
+      scenario(`preserves the session request prefix during ${reason} compaction (${api.protocol.id})`, function* (s) {
         const agents = yield* Agent.Service
         const hooks = yield* PluginHooks.Service
         const compaction = yield* SessionCompaction.Service
@@ -3135,9 +3155,9 @@ describe("SessionRunnerLLM", () => {
         const agentID = Agent.ID.make("reviewer")
         const variant = Model.VariantID.make("test-variant")
         s.currentModel = LanguageModel.make({
-          id: route === AnthropicMessages.route ? "claude-sonnet-4-6" : "gpt-5",
-          provider: route === AnthropicMessages.route ? "anthropic" : "openai",
-          route,
+          id: api.name === "messages" ? "claude-sonnet-4-6" : "gpt-5",
+          provider: api.name === "messages" ? "anthropic" : "openai",
+          api,
         })
         yield* agents.transform((editor) =>
           editor.update(agentID, (agent) => {
@@ -3225,7 +3245,7 @@ describe("SessionRunnerLLM", () => {
         // Compare wire content without the cache breakpoints that move to the new final message.
         const before = yield* compileRequest({ ...normal, cache: "none" })
         const after = yield* compileRequest({ ...compact, cache: "none" })
-        const key = route === OpenAIResponses.route ? "input" : "messages"
+        const key = api.name === "responses" ? "input" : "messages"
         const input = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))
         const prefix = input(before.body[key])
         expect(input(after.body[key]).slice(0, prefix.length)).toEqual([...prefix])
@@ -3889,7 +3909,15 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("automatically persists native windows, retains earlier users, and waits for fresh usage", function* (s) {
-    s.currentModel = LanguageModel.make({ id: "native", provider: "openai", route: OpenAIResponses.route })
+    s.currentModel = LanguageModel.make({
+      id: "native",
+      provider: "openai",
+      api: OpenAIResponses.api.with({
+        baseURL: "https://api.openai.com/v1",
+        metadataKey: "openai",
+        options: { providerOptions: { store: false, include: ["reasoning.encrypted_content"] } },
+      }),
+    })
     modelLimits.set("native", { context: 11_000, output: 1_000 })
     s.compaction = { type: "native" }
     const agents = yield* Agent.Service
@@ -3941,7 +3969,15 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("recovers an overflowing native window with another native compaction", function* (s) {
-    s.currentModel = LanguageModel.make({ id: "native", provider: "openai", route: OpenAIResponses.route })
+    s.currentModel = LanguageModel.make({
+      id: "native",
+      provider: "openai",
+      api: OpenAIResponses.api.with({
+        baseURL: "https://api.openai.com/v1",
+        metadataKey: "openai",
+        options: { providerOptions: { store: false, include: ["reasoning.encrypted_content"] } },
+      }),
+    })
     modelLimits.set("native", { context: 11_000, output: 1_000 })
     s.compaction = { type: "native" }
     const checkpoint = (encrypted: string) =>
@@ -4027,6 +4063,69 @@ describe("SessionRunnerLLM", () => {
     ])
     yield* replaySessionProjection(sessionID)
     expect(yield* s.context).toMatchObject([{ type: "compaction" }, { type: "assistant", finish: "stop" }])
+  })
+
+  scenario("requires thinking signatures on a route that rejected an empty one", function* (s) {
+    s.currentModel = LanguageModel.make({
+      id: "glm-4.6",
+      provider: "gateway",
+      api: AnthropicMessages.api.with({ baseURL: "https://gateway.test/v1", metadataKey: "gateway" }),
+    })
+    const unsigned = { gateway: { signature: "" } }
+    yield* s.llm.push(
+      TestLLM.stop(
+        StreamEvent.reasoningStart({ id: "reasoning-1", providerMetadata: unsigned }),
+        StreamEvent.reasoningDelta({ id: "reasoning-1", text: "Think" }),
+        StreamEvent.reasoningEnd({ id: "reasoning-1", providerMetadata: unsigned }),
+        StreamEvent.textStart({ id: "text-1" }),
+        StreamEvent.textDelta({ id: "text-1", text: "First answer" }),
+        StreamEvent.textEnd({ id: "text-1" }),
+      ),
+    )
+    yield* s.runPrompt("First")
+    yield* s.llm.push(
+      TestLLM.failAfter(
+        new AIError({
+          reason: classifyProviderFailure({
+            message: "messages.1.content.0: Invalid `signature` in `thinking` block",
+            status: 400,
+          }),
+        }),
+      ),
+      TestLLM.text("Second answer", "text-2"),
+      TestLLM.text("Third answer", "text-3"),
+    )
+    yield* s.runPrompt("Second")
+    yield* s.runPrompt("Third")
+
+    expect(s.requests.map((request) => request.model.compatibility?.requireSignature)).toEqual([
+      undefined,
+      undefined,
+      true,
+      true,
+    ])
+    const sent = (yield* compileRequest(s.requests[1]!)).body
+    const retried = (yield* compileRequest(s.requests[2]!)).body
+    expect(sent).toMatchObject({
+      messages: [
+        { role: "user" },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Think", signature: "" },
+            { type: "text", text: "First answer" },
+          ],
+        },
+        { role: "user" },
+      ],
+    })
+    expect(retried).toMatchObject({
+      messages: [
+        { role: "user" },
+        { role: "assistant", content: [{ type: "text", text: "First answer" }] },
+        { role: "user" },
+      ],
+    })
   })
 
   scenario("refreshes preparation after overflow compaction without promoting new input", function* (s) {
