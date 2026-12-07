@@ -1445,7 +1445,6 @@ declare module "opencode:plugin" {
       media_blob?: boolean
       artifacts?: boolean
       console_watches?: boolean
-      model_speeds?: boolean
       full_codemode?: boolean
       codemode_repl?: boolean
       codemode_agents?: boolean
@@ -1476,6 +1475,7 @@ declare module "opencode:plugin" {
       }
       subagent_depth?: number
       location_idle_timeout?: string | false
+      machine_relays?: string[] | false
       policies?: Array<{
         action: "provider.use" | "tool.use" | "experimental.tool.auto" | "experimental.permission.save" | "integration.connect" | "integration.use" | "mcp.use" | "skill.use" | "plugin.use" | "websearch.use"
         resource: string
@@ -2400,6 +2400,7 @@ declare module "opencode:plugin" {
     expires: number
     reach: Array<MachineReach | {
       type: "iroh"
+      relays?: string[]
     }>
   }
 
@@ -2611,9 +2612,6 @@ declare module "opencode:plugin" {
     body?: Record<string, unknown>
     capabilities: ModelCapabilities
     variants: ModelVariant[]
-    experimental?: {
-      speed?: ModelSpeed
-    }
     time: {
       released: number
     }
@@ -2640,12 +2638,6 @@ declare module "opencode:plugin" {
   }
 
   export type ModelSettings = Record<string, unknown>
-
-  export type ModelSpeed = {
-    base: string
-    id: string
-    faster: boolean
-  }
 
   export type ModelType = "chat" | "decision" | "image" | "video" | "realtime" | "embedding" | "transcription" | string
 
