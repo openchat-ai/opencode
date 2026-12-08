@@ -35,8 +35,10 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { Agent } from "./agent.js"
 import { App } from "./app.js"
 import { Bus } from "./bus.js"
+import type { CodeModeAgents } from "./codemode/agents.js"
 import { CodeModeCatalog } from "./codemode/catalog.js"
 import { ServerHandoff } from "./codemode/handoff-signal.js"
+import { CodeModeRepl } from "./codemode/repl.js"
 import { CodeModeJob } from "./codemode/job.js"
 import { CodeModeSnapshotFile } from "./codemode/snapshot-file.js"
 import { CodeModeSnapshots } from "./codemode/snapshots.js"
@@ -102,7 +104,7 @@ export interface SnapshotOptions {
   /** What `opencode://` fetch sends requests through; see the `opencode_api` flag. */
   readonly api?: Context.Context<CodeModeTool.Api>
   /** What runs Code Mode's agent() and llm() with `mode.agents`. */
-  readonly agents?: Context.Context<CodeModeTool.Agents>
+  readonly agents?: CodeModeAgents.Interface
   readonly tools?: Policy
 }
 
@@ -197,6 +199,7 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const snapshots = yield* CodeModeSnapshots.Service
     const handoff = yield* ServerHandoff.Service
+    const repl = yield* CodeModeRepl.Service
     const database = Option.getOrUndefined(yield* Effect.serviceOption(Database.Service))
 
     type NormalizedItem = Tool.Content | "decode" | "size"
@@ -671,18 +674,20 @@ const layer = Layer.effect(
                   namespaces: data.namespaces,
                   definitions: data.definitions,
                 }
-                const tool = CodeModeTool.create(
+                const tool = CodeModeTool.create({
                   inventory,
                   mode,
-                  (name, item, input, context) => run(inventory.tools, item, name, input, context, reachable),
+                  executeTool: (name, item, input, context) =>
+                    run(inventory.tools, item, name, input, context, reachable),
                   permission,
-                  options?.services,
-                  options?.api,
-                  options?.agents,
-                  durableRunner(inventory.tools, reachable),
+                  services: options?.services,
+                  api: options?.api,
+                  agents: options?.agents,
+                  durable: durableRunner(inventory.tools, reachable),
                   handoff,
-                  database?.db,
-                )
+                  db: database?.db,
+                  repl,
+                })
                 const entry = cached ?? {
                   inventory,
                   value: CodeModeTool.catalog(inventory),
@@ -860,6 +865,7 @@ const layer = Layer.effect(
           // when full_codemode is off or a policy hides it.
           tools: data.tools,
           durable: durableRunner(data.tools, data.tools),
+          repl,
         })
       }),
     })
@@ -996,5 +1002,6 @@ export const node = makeLocationNode({
     Bus.node,
     CodeModeSnapshotFile.node,
     ServerHandoff.node,
+    CodeModeRepl.node,
   ],
 })
