@@ -584,15 +584,16 @@ describe("ModelResolver", () => {
           ),
         ),
       )
-    const native = [
+    const packages = [
       "@opencode/ai/providers/openai-compatible",
       "@opencode/ai/providers/anthropic",
       "@opencode/ai/providers/google",
-    ].map((name) =>
+    ]
+    const native = packages.map((name) =>
       model(name, {
         providerID: Provider.ID.make("acme-ai"),
         settings: { apiKey: "configured-key", baseURL: `https://gateway.example.com/${name.split("/").at(-1)}` },
-        headers: { authorization: "Bearer stale", "x-gateway-key": "{identity:acme}" },
+        headers: { authorization: "Bearer stale", "x-gateway-key": "header" },
       }),
     )
 
@@ -609,7 +610,7 @@ describe("ModelResolver", () => {
             ["token-1", "token-2", "token-3", "token-4", "token-5", "token-6"].map((token) => `Bearer ${token}`),
           )
           for (const headers of sentHeaders) {
-            expect(headers["x-gateway-key"]).toBe("header-token")
+            expect(headers["x-gateway-key"]).toBe("header")
             expect(headers["x-api-key"]).toBeUndefined()
             expect(headers["x-goog-api-key"]).toBeUndefined()
           }
@@ -623,6 +624,35 @@ describe("ModelResolver", () => {
         ),
       )
     })
+
+    it.effect("sends the token only in a header that references the provider's identity", () =>
+      withConfigEnv({}, () =>
+        Effect.gen(function* () {
+          const resolver = yield* ModelResolver.Service
+          for (const name of packages) {
+            const resolved = yield* resolver.resolveModel(
+              model(name, {
+                providerID: Provider.ID.make("acme-ai"),
+                settings: {
+                  apiKey: "configured-key",
+                  baseURL: `https://gateway.example.com/${name.split("/").at(-1)}`,
+                },
+                headers: { "x-gateway-key": "{identity:acme}" },
+              }),
+            )
+            const headers = (yield* sent(resolved.model)).headers
+            expect(headers["x-gateway-key"]).toBe("header-token")
+            expect(headers.authorization).toBeUndefined()
+            expect(headers["x-api-key"]).toBeUndefined()
+            expect(headers["x-goog-api-key"]).toBeUndefined()
+          }
+        }).pipe(
+          Effect.provide(
+            resolverLayer({ provider: acmeProvider(), identities: identities(() => Effect.succeed("token")) }),
+          ),
+        ),
+      ),
+    )
 
     it.effect("fails with the identity's message, and fails closed for an identity no config defines", () =>
       Effect.gen(function* () {
@@ -1874,10 +1904,21 @@ describe("ModelResolver", () => {
     Effect.gen(function* () {
       const settings = { apiKey: "secret", timeout: 12_000, headerTimeout: 3_000, chunkTimeout: 4_000 }
       const providerID = Provider.ID.make("timed")
+      const canonical = Provider.ID.make("console-timed")
       const entries = [
-        model("@opencode/ai/providers/openai/images", { providerID, modelID: "gpt-image-2", settings }),
-        model("@opencode/ai/providers/xai/videos", { providerID, modelID: "grok-imagine-video-1.5", settings }),
-        model("@opencode/ai/providers/google/decisions", { providerID, modelID: "gemini-2.5-flash", settings }),
+        model("@opencode/ai/providers/openai/images", { providerID, canonical, modelID: "gpt-image-2", settings }),
+        model("@opencode/ai/providers/xai/videos", {
+          providerID,
+          canonical,
+          modelID: "grok-imagine-video-1.5",
+          settings,
+        }),
+        model("@opencode/ai/providers/google/decisions", {
+          providerID,
+          canonical,
+          modelID: "gemini-2.5-flash",
+          settings,
+        }),
       ].map((entry, index) =>
         Info.make({
           ...entry,
@@ -1947,6 +1988,7 @@ describe("ModelResolver", () => {
       expect(image?.transport?.http?.timeout).toEqual(expected)
       expect(video?.transport?.http?.timeout).toEqual(expected)
       expect(decision?.transport?.http?.timeout).toEqual(expected)
+      expect([image?.native, video?.native, decision?.native]).toEqual([undefined, undefined, undefined])
     }),
   )
 
