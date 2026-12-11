@@ -72,6 +72,7 @@ export type VideoRequestInput<Model extends VideoModel = VideoModel> = Omit<
   readonly start?: Media.ImageAsset | Media.Data
   readonly end?: Media.ImageAsset | Media.Data
   readonly references?: ReadonlyArray<Media.Input>
+  /** Provider options. Keys the API types map to its own fields; any other key is sent as written. */
   readonly native?: NoInfer<NativeOptionsOf<Model>>
 }
 

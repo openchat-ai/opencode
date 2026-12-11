@@ -47,7 +47,7 @@ const TranscriptionRequestSchema = Schema.Struct({
   /** Routes that cannot produce the requested granularity fail typed; routes may return more than asked. */
   timestamps: Schema.optional(TranscriptionTimestamps),
   diarize: Schema.optional(Schema.Boolean),
-  speakers: Schema.optional(Schema.Int),
+  speakers: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   native: Schema.optional(NativeOptions),
 })
 
@@ -65,6 +65,7 @@ export type TranscriptionRequestInput<Model extends TranscriptionModel = Transcr
 > & {
   /** An asset or plain data with a detectable type: bytes, an `ArrayBuffer`, a `URL`, or a data, http(s) or base64 string. */
   readonly audio: Media.Input
+  /** Provider options. Keys the API types map to its own fields; any other key is sent as written. */
   readonly native?: NoInfer<NativeOptionsOf<Model>>
 }
 

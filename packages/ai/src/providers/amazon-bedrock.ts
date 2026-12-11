@@ -7,6 +7,7 @@ import { BedrockAuth, type Credentials } from "../protocols/utils/bedrock-auth.j
 import { claudeVersion } from "../protocols/utils/claude-model.js"
 import { readNow } from "../api-internal.js"
 import { Provider } from "../provider.js"
+import type { ApiKeyInput } from "../secret.js"
 import { ProviderID, mergeRequestOptions, type RequestOptions, AIError } from "../schema/index.js"
 import { statelessResponses } from "./open-responses-options.js"
 import { openAIDefaultOptions, type OpenAINativeOptionsInput } from "./openai-options.js"
@@ -40,7 +41,7 @@ const mantleMessages = {
 export const amazonBedrock = (
   input: Provider.Settings<BedrockConverse.OptionsInput> & {
     /** Bedrock API key. Falls back to `AWS_BEARER_TOKEN_BEDROCK`; bearer auth takes precedence over SigV4. */
-    readonly apiKey?: string
+    readonly apiKey?: ApiKeyInput
     /** `sigv4` ignores `apiKey` fallbacks from the environment; `bearer` requires a token. */
     readonly auth?: "bearer" | "sigv4"
     /**
@@ -60,7 +61,7 @@ export const amazonBedrock = (
     readonly topP?: number
   } = {},
 ) => {
-  const { apiKey, auth, baseURL, credentials, profile, topP, ...settings } = input
+  const { apiKey, auth, baseURL, credentials, profile, region: _, topP, ...settings } = input
   const mode = auth === "bearer" || auth === "sigv4" ? auth : undefined
   // One region for the host and the signature, so a request is never signed for another region than it is sent to.
   const configured = BedrockAuth.region({ region: input.region, credentials })

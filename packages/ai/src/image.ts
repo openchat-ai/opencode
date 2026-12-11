@@ -41,7 +41,7 @@ const ImageRequestSchema = Schema.Struct({
   model: ImageModelSchema,
   prompt: Schema.String,
   images: Schema.optional(Schema.Array(Media.AssetSchema)),
-  n: Schema.optional(Schema.Int),
+  n: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   aspect: Schema.optional(ImageAspectRatio),
   resolution: Schema.optional(Schema.String),
   native: Schema.optional(NativeOptions),
@@ -65,6 +65,7 @@ export type ImageRequestInput<Model extends ImageModel = ImageModel> = Omit<
 > & {
   /** Edit sources or style/subject references, in order: assets or plain data with a detectable type. */
   readonly images?: ReadonlyArray<Media.Input>
+  /** Provider options. Keys the API types map to its own fields; any other key is sent as written. */
   readonly native?: NoInfer<NativeOptionsOf<Model>>
 }
 

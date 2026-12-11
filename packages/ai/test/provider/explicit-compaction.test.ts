@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect, Schema } from "effect"
-import { ai, LanguageModel, Message, ToolDefinition } from "../../src/effect.js"
+import { ai, Message, ToolDefinition } from "../../src/effect.js"
 import { Api } from "../../src/api.js"
 import { Auth } from "../../src/route/auth.js"
 import { OpenAIResponses } from "../../src/protocols/openai-responses.js"
@@ -8,10 +8,11 @@ import { OpenAI } from "../../src/providers/openai.js"
 import { Azure } from "../../src/providers/azure.js"
 import { XAI } from "../../src/providers/xai.js"
 import { Anthropic } from "../../src/providers/anthropic.js"
-import { OpenAICompatibleResponses } from "../../src/providers/openai-compatible-responses.js"
+import { OpenAICompatible } from "../../src/providers/openai-compatible.js"
 import { testEffect } from "../lib/effect.js"
 import { dynamicResponse, fixedResponse } from "../lib/http.js"
 import { sseEvents } from "../lib/sse.js"
+import { languageModel } from "../lib/model.js"
 
 const checkpoint = { type: "compaction", id: "cmp_1", encrypted_content: "opaque" }
 const retained = {
@@ -76,7 +77,7 @@ testEffect(
       },
     })
     const request = ai.request({
-      model: LanguageModel.make({ id: "fixture", provider: "openai", api }),
+      model: languageModel({ id: "fixture", provider: "openai", api }),
       prompt: "hello",
       system: "system instructions",
       http: {
@@ -215,7 +216,7 @@ const retainedItems = [
 for (const model of [
   OpenAI.openai({ apiKey: "test" }).model("gpt-5.3-codex"),
   ...[undefined, "custom"].map((metadataKey) =>
-    LanguageModel.make({
+    languageModel({
       id: "fixture",
       provider: "openai",
       api: Api.http({
@@ -480,10 +481,10 @@ for (const model of [
 
 for (const model of [
   Anthropic.anthropic({ apiKey: "test" }).model("claude-opus-4-6"),
-  OpenAICompatibleResponses.openaiCompatibleResponses({
+  OpenAICompatible.openaiCompatible({
     apiKey: "test",
     baseURL: "https://compatible.example/v1",
-  }).model("model"),
+  }).model("model", { api: "responses" }),
 ]) {
   testEffect(fixedResponse("must not execute")).effect(
     `${model.api.name} does not inherit an unsupported compact endpoint`,
