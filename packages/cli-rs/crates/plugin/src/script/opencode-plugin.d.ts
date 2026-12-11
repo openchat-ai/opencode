@@ -1480,6 +1480,7 @@ declare module "opencode:plugin" {
       model_speeds?: boolean
       full_codemode?: boolean
       codemode_repl?: boolean
+      codemode_shell_timeout?: boolean
       codemode_agents?: boolean
       machines?: boolean
       home_memory?: boolean
@@ -1488,6 +1489,8 @@ declare module "opencode:plugin" {
       compaction_jobs?: boolean
       sqlite_fts?: boolean
       litellm?: boolean
+      portkey?: boolean
+      kong?: boolean
       browser_stream_tunnel?: boolean
       identities?: boolean
       rich_media?: boolean

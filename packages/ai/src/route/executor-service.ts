@@ -1,7 +1,7 @@
 import { Cause, Context, Effect, Option, Schema, Stream } from "effect"
 import { HttpClientError, type Headers, type HttpClientRequest, type HttpClientResponse } from "effect/http"
-import { AIError, HttpContext, TransportError } from "../schema/errors.js"
-import type { ClientTls, RequestTimeout } from "../schema/options.js"
+import { AIError, HttpContext } from "../schema/errors.js"
+import { decodeTimeouts, type ClientTls, type Timeouts } from "../schema/options.js"
 
 // The service tag lives in its own leaf module so `Media.Asset` (imported by the schema layer) can require the
 // executor without pulling the full executor implementation, and therefore the schema barrel, into a cycle.
@@ -34,14 +34,13 @@ export const CurrentTls = Context.Reference<ClientTls | undefined>("@opencode/AI
 })
 
 /**
- * Per-phase HTTP timeouts for requests executed while it is set. Transports set it from `request.http.timeout`;
- * `RequestExecutor` applies defaults (`DEFAULT_HTTP_TIMEOUT_MS` for headers, `DEFAULT_CHUNK_TIMEOUT_MS` between
- * response chunks) whenever a phase is left unset.
+ * Per-phase HTTP timeouts for requests executed while it is set. Transports set it from `request.http.timeout`
+ * through `withTimeout`; by default it holds the defaults (`DEFAULT_HTTP_TIMEOUT_MS` for headers,
+ * `DEFAULT_CHUNK_TIMEOUT_MS` between response chunks, no whole-request limit).
  */
-export const CurrentTimeout = Context.Reference<RequestTimeout | undefined>(
-  "@opencode/AI/RequestExecutor/CurrentTimeout",
-  { defaultValue: () => undefined },
-)
+export const CurrentTimeout = Context.Reference<Timeouts>("@opencode/AI/RequestExecutor/CurrentTimeout", {
+  defaultValue: () => decodeTimeouts(undefined),
+})
 export type Service = RequestExecutorService
 
 /**
@@ -112,13 +111,58 @@ const NativeTransportFailure = Schema.Struct({
 })
 const decodeNativeTransportFailure = Schema.decodeUnknownOption(NativeTransportFailure)
 
+// An error and the errors it wraps, outermost first: wrappers such as undici's "fetch failed" carry the code on their
+// cause.
+const failureChain = (error: unknown, depth = 0): ReadonlyArray<typeof NativeTransportFailure.Type> => {
+  const failure = depth > 4 ? undefined : Option.getOrUndefined(decodeNativeTransportFailure(error))
+  return failure ? [failure, ...failureChain(failure.cause, depth + 1)] : []
+}
+
+// The error's code, else its direct cause's, else the error itself.
 const nativeTransportFailure = (error: unknown) => {
-  const failure = Option.getOrUndefined(decodeNativeTransportFailure(error))
-  if (!failure) return undefined
-  if (failure.code !== undefined) return failure
-  const cause = Option.getOrUndefined(decodeNativeTransportFailure(failure.cause))
-  if (cause?.code !== undefined) return cause
-  return failure
+  const chain = failureChain(error)
+  return chain.slice(0, 2).find((failure) => failure.code !== undefined) ?? chain[0]
+}
+
+const transportDetail = (failure: { readonly message: string; readonly code?: string | undefined }) =>
+  failure.code && !failure.message.includes(failure.code) ? `${failure.code}: ${failure.message}` : failure.message
+
+// What runtimes give a network failure: the system error codes of Node, undici and Bun, and undici's messages for a
+// request that couldn't be sent or a connection that ended. A thrown error tells nothing else about where it came from.
+const NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENETDOWN",
+  "ConnectionRefused",
+  "ConnectionClosed",
+  "FailedToOpenSocket",
+])
+const NETWORK_MESSAGES = new Set(["fetch failed", "failed to fetch", "terminated", "other side closed"])
+
+/** A thrown runtime network failure, such as `ECONNRESET`, as the executor reports one: a transport error. */
+export const networkError = (error: unknown, operation: HttpOperation) => {
+  // The deepest one in the chain names the failure most precisely.
+  const native = failureChain(error).findLast(
+    (failure) =>
+      (failure.code !== undefined && (NETWORK_CODES.has(failure.code) || failure.code.startsWith("UND_ERR"))) ||
+      NETWORK_MESSAGES.has(failure.message.trim().toLowerCase()),
+  )
+  if (native === undefined) return undefined
+  return new AIError({
+    reason: new AIError.Network({
+      message: operation === "read" ? `${CONNECTION_LOST}: ${transportDetail(native)}` : transportDetail(native),
+      cause: error,
+      transport: "http",
+      operation,
+      code: native.code,
+    }),
+  })
 }
 
 // HTTP hooks re-wrap response bodies, so a read failure can arrive as an HttpClientError caused by
@@ -144,20 +188,15 @@ export const httpError = (input: {
   readonly http?: HttpContext
 }) => {
   const request = HttpClientError.isHttpClientError(input.error) ? input.error.request : input.request
-  const transportError = (failure: {
-    readonly message: string
-    readonly code?: string | undefined
-    readonly timeout?: "chunk" | "total" | undefined
-  }) =>
+  const transportError = (failure: { readonly message: string; readonly code?: string | undefined }) =>
     new AIError({
-      reason: new TransportError({
+      reason: new AIError.Network({
         message: failure.message,
         cause: source,
         http: input.http,
         transport: "http",
         operation: input.operation,
         code: failure.code,
-        timeout: failure.timeout,
         url: request.url,
       }),
     })
@@ -165,20 +204,27 @@ export const httpError = (input: {
   const source = rootCause(input.error)
   const native = nativeTransportFailure(source)
   const code = native?.code
-  const detail =
-    code && native?.message && !native.message.includes(code) ? `${code}: ${native.message}` : native?.message
+  const detail = native && transportDetail(native)
   const message = detail ?? (input.error instanceof Error ? input.error.message : undefined)
 
+  // A runtime that names its own code for the timeout reports a connection failure.
+  if ((Cause.isTimeoutError(input.error) || Cause.isTimeoutError(source)) && code !== undefined)
+    return transportError({ message: message ?? "HTTP transport timed out", code })
   if (Cause.isTimeoutError(input.error) || Cause.isTimeoutError(source))
-    return transportError({
-      message: message ?? "HTTP transport timed out",
-      code: code ?? "Timeout",
-      timeout: source instanceof BodyTimeoutError ? source.scope : undefined,
+    return new AIError({
+      reason: new AIError.Timeout({
+        message: message ?? "HTTP transport timed out",
+        cause: source,
+        http: input.http,
+        operation: input.operation,
+        scope: source instanceof BodyTimeoutError ? source.scope : undefined,
+        url: request.url,
+      }),
     })
   if (!HttpClientError.isHttpClientError(input.error))
     return transportError({ message: message ?? "HTTP transport failed", code })
   // Effect reports every response body read failure as a DecodeError, but the raw byte stream decodes
-  // nothing: provider output parsing happens later and fails as InvalidProviderOutput.
+  // nothing: provider output parsing happens later and fails as InvalidOutput.
   if (input.operation === "read" && input.error.reason._tag === "DecodeError")
     return transportError({ message: detail ? `${CONNECTION_LOST}: ${detail}` : CONNECTION_LOST, code })
   if (input.error.reason._tag === "TransportError") {

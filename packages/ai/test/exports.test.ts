@@ -1,6 +1,6 @@
 import { internal } from "../src/api-internal.js"
 import { describe, expect, test } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { HttpClient } from "effect/http"
 import { ai, AI, AIError, LanguageModel, StreamEvent, Media, RawEvent, WebSocket } from "@opencode/ai/effect"
 import { Api, RequestExecutor } from "@opencode/ai/internal"
@@ -90,10 +90,44 @@ describe("public exports", () => {
     expect(promise.ai.embedding.generate).toBeFunction()
   })
 
+  test("the Promise root exports only the schema values a Promise caller uses", async () => {
+    const promise = await import("@opencode/ai")
+    expect(
+      Object.entries(promise)
+        .filter(([, value]) => Schema.isSchema(value))
+        .map(([name]) => name)
+        .sort(),
+    ).toEqual([
+      "AIError",
+      "CompactionPart",
+      "ContentBlockID",
+      "EffortPart",
+      "MediaEvent",
+      "MediaPart",
+      "Message",
+      "ModelID",
+      "ProviderID",
+      "RawEvent",
+      "ReasoningPart",
+      "ResponseID",
+      "StepStart",
+      "StreamEvent",
+      "SystemPart",
+      "TextPart",
+      "ToolCallID",
+      "ToolCallPart",
+      "ToolDefinition",
+      "ToolEntry",
+      "ToolNamespace",
+      "ToolResultPart",
+      "ToolResultValue",
+    ])
+  })
+
   test("both entry points build custom providers and APIs", async () => {
     const promise = await import("@opencode/ai")
     const effect = await import("@opencode/ai/effect")
-    expect(promise.Provider).toBe(Provider)
+    expect(promise.Provider.make).toBe(Provider.make)
     expect(effect.Provider).toBe(Provider)
     expect(Object.keys(promise.Api).filter((name) => name !== "Api")).toEqual(["make"])
     expect(Object.keys(effect.Api).filter((name) => name !== "Api")).toEqual(["make"])
