@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **Open Responses:** the shared parser now streams raw reasoning as `response.reasoning_text.delta` events arrive instead of waiting for `response.reasoning_text.done`.
+- **Cancelling dropped queued generations:** dropping a polling `generate` future or `stream` while a queued media job is still running now spawns a best-effort upstream `cancel` (bounded at 5s on the client `Clock`).
+- **Bodiless POST requests:** sent `Content-Length: 0` in `ReqwestTransport` when a `POST` request has no body (such as Google Interactions job cancellations), preventing HTTP 411 responses.
+
+## [0.1.1] - 2026-12-11
+
+### Fixed
+
+- **Crate license file:** bundled a copy of the MIT `LICENSE` file in the published `opencode-ai` crate tarball.
+
 ## [0.1.0] - 2026-12-11
 
 Initial `0.1.0` release of `opencode-ai`, the async Rust port of `@opencode/ai` (Rust 2024 edition, MSRV 1.88). It shares wire formats, defaults, error classification, and recorded replay cassettes with `@opencode/ai`.
