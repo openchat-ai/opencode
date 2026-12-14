@@ -109,7 +109,7 @@ impl App {
         // The draft's tab becomes the session's, where it stands.
         let draft = self.promote_draft(id, directory);
         if let Some(tok) = draft.as_deref().or(draft_route.as_deref()) {
-            let header_view_run = (!self.narrow() && session_view::TimelineHost::smooth_timeline(self))
+            let header_view_run = session_view::TimelineHost::smooth_timeline(self)
                 .then(|| self.view_runs());
             self.queue.starts.note_launch(id, tok, header_view_run);
         }
@@ -238,7 +238,7 @@ impl App {
             }
             let action = match Tracked::untracked(&self.unsent).get(&prompt_id) {
                 Some(sent) if sent.phase == Phase::Accepted => Action::Confirm,
-                Some(sent) if matches!(sent.phase, Phase::Failed { .. }) => Action::Failed(sent.why().to_owned()),
+                Some(sent) if matches!(sent.phase, Phase::Failed { .. }) => Action::Failed(crate::send_failed::reason::localize(sent.why()).to_owned()),
                 Some(sent) if is_creating && !sent.creates() => Action::PromoteOnly,
                 Some(_) => Action::None,
                 None if is_creating && !Tracked::untracked(&self.unsent).is_reading() => Action::Probe,

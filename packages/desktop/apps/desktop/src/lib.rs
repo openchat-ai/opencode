@@ -444,10 +444,15 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
                 if !focused {
                     popup::dismiss_rune_fallback(s, tx);
                 }
+                incoming::on_focus(s, focused, tx);
             })
             .on_open_url(deep_links::open)
-            // A sleep stops the window's clock but not the wall's: snoozed tabs re-check on wake.
-            .on_power(tabs::snooze::on_power)
+            // A sleep stops the window's clock but not the wall's: snoozed tabs re-check on wake,
+            // and stream backlogs discard + resync instead of replaying as live.
+            .on_power(|s, event, tx| {
+                tabs::snooze::on_power(s, event, tx);
+                incoming::on_power(s, event, tx);
+            })
             // The page's server's copy of the session data moves into the window whose turn it is.
             .turn_scope(servers::runtime::enter, servers::runtime::leave)
             .on_modifiers(view::home_modifiers)
@@ -496,7 +501,7 @@ pub fn run_native() {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     updater::apply::run_if_asked();
     #[cfg(target_os = "linux")]
-    launch::exit_after_appimage_install_if_asked();
+    rune::handoff::exit_after_appimage_install_if_asked();
     // Configure mimalloc on Linux before any `run_native` helper allocates on the main thread so
     // initial small pages commit in 16 KiB steps on demand (no-op on Windows/macOS system heaps).
     commit_pages_on_demand();
@@ -507,10 +512,10 @@ pub fn run_native() {
     opencode_plugin_runtime::tasks::configure_on_idle(on_worker_idle);
     // Before anything is started: what this process starts doesn't inherit the installer's layer.
     #[cfg(windows)]
-    launch::compat_layer::shed();
+    rune::handoff::shed_pca_compat_layers();
     // And none of them holds the install folder as its working folder (an update renames it).
     #[cfg(windows)]
-    launch::leave_install_folder();
+    rune::handoff::leave_install_folder();
     // The setup's run of a new install: the GPU's cache is made and nothing else starts.
     #[cfg(windows)]
     launch::warm_gpu_if_asked();
@@ -538,9 +543,17 @@ pub fn run_native() {
     install::run_if_asked();
     launch::print_version_if_asked();
     #[cfg(target_os = "macos")]
-    launch::stage_warm_if_asked();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    launch::update_ready::signal_main_entered();
+    rune::handoff::stage_warm_macos_if_asked(Some(&format!(
+        "opencode-rune {} ({})",
+        updater::build_version(),
+        updater::build_channel(),
+    )));
+    // SAFETY: called once on the main thread at startup before any worker thread is spawned;
+    // scrubs `RUNE_READY_DIR`, `RUNE_UPDATE_*`, and `OPENCODE_UPDATE_*` so child PTYs never inherit them.
+    #[allow(unsafe_code)]
+    unsafe {
+        rune::handoff::enter_main(Some("OPENCODE_UPDATE"));
+    }
     #[cfg(target_os = "macos")]
     rune::promote_launch_qos();
     #[cfg(feature = "office")]
@@ -555,7 +568,7 @@ pub fn run_native() {
     // The exe's own pages for this launch, asked for at once on a thread instead of one disk
     // read per page fault (a new build's first start, or memory pressure since the last one).
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    launch::image_pages::ask();
+    rune::handoff::ask_image_pages(dirs::cache().as_deref());
     // The app's state, read on its own thread beside the instance claim (`storage::start`). A
     // launch while the app runs hands its links (`deep_links`) to it and ends here.
     storage::start();
@@ -622,8 +635,7 @@ pub fn run_native() {
     // Drive's run has no window: none of a window launch's platform hooks (the Mac app's launch,
     // the notification identity, the GPU/font warm-ups, the app icon) apply.
     if drive {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        launch::update_ready::signal_first_frame_ready();
+        rune::handoff::signal_ready();
         return launch::drive::run();
     }
     telemetry::startup("launch.platform", rune_mac::launch);
@@ -643,7 +655,7 @@ pub fn run_native() {
     telemetry::startup("launch.fonts", rune::text::prewarm_system_fonts);
     telemetry::startup("launch.icon", launch::apply_app_icon);
     #[cfg(target_os = "macos")]
-    launch::update_ready::drain_prev_pid_asn();
+    rune::handoff::drain_prev_pid_asn();
     if !headless() {
         launch::defer();
         rune::marks::mark("windows.launch");
@@ -657,9 +669,8 @@ pub fn run_native() {
     }
     // Non-realtime headless runs intentionally skip live window presentation; signal ready now
     // so an update relaunch carrying headless CLI flags never triggers a false rollback.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if !realtime() {
-        launch::update_ready::signal_first_frame_ready();
+        rune::handoff::signal_ready();
     }
     // The harness's `--realtime` probes launch as a window does: the server's first reads
     // wait for `on_ready`, which only a realtime run calls (after its first frame).
@@ -706,8 +717,7 @@ pub fn run_native() {
             files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            launch::update_ready::signal_first_frame_ready();
+            rune::handoff::signal_ready();
             appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);
@@ -724,6 +734,7 @@ pub fn run_native() {
                 popup::dismiss_rune_fallback(s, tx);
             }
             crate::view::tab_preview::on_window_focus(s, focused, tx);
+            incoming::on_focus(s, focused, tx);
         })
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
