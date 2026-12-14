@@ -548,17 +548,13 @@ pub(in crate::shell::view) fn composer_dock_with(
     })
 }
 
-/// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page
-/// takes every other drop (`dropzone`).
+/// Timeline images dragged out of the page may only reattach on the composer.
 pub(in crate::shell::view) fn composer(s: &App, p: &Pal) -> El {
-    session_view::composer::composer(s, p)
-        .on_drop_files(crate::dropzone::drop)
-        .accepts_files(session_view::images::drag::is_own)
-        .on_drop_hover(crate::dropzone::hover)
+    crate::dropzone::composer(session_view::composer::composer(s, p))
 }
 
 /// The composer, keyed `{scope}-composer` when `scope` isn't empty (copies on one stage).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
     session_view::composer::composer_in(s, p, scope)
 }
