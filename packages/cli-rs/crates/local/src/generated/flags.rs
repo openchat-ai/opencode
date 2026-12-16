@@ -4,12 +4,14 @@
 pub const FLAGS: &[&str] = &[
     "todo",
     "media_blob",
+    "session_asset",
     "artifacts",
     "console_watches",
     "model_promotions",
     "model_speeds",
     "full_codemode",
     "codemode_wait",
+    "subagent_join",
     "codemode_repl",
     "codemode_shell_timeout",
     "codemode_agents",
@@ -27,6 +29,7 @@ pub const FLAGS: &[&str] = &[
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
+    "no_project",
     "sidebar_multi_select",
     "env_secrets",
 ];
@@ -37,6 +40,7 @@ pub const OPT_IN_ONLY: &[&str] = &[
     "codemode_wait",
     "env_secrets",
     "model_speeds",
+    "idle_compaction",
 ];
 
 /// Flags that stay off outside local and dev builds, whatever turns them on.
