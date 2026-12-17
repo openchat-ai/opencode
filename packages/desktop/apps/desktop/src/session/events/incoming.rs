@@ -74,7 +74,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
     let is_status = matches!(
         h,
         crate::events::Heard::Message(m)
-            if matches!(**m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::Inbox { result: Err(_), .. } | Incoming::ProjectOpenFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_))
+            if matches!(**m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::Inbox { result: Err(_), .. } | Incoming::ProjectOpenFailed { .. } | Incoming::WorktreesFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_))
     );
     if is_status {
         *need_heard_check = true;
@@ -106,7 +106,9 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 if let Some(archive) = s.sidebar_inbox.archives.get_mut(&server) {
                     archive.list.retain(|a| !ids.iter().any(|d| d == a.id));
                 }
-                s.close_browser_tabs_for_session(id);
+                for del in &ids {
+                    s.close_browser_tabs_for_session(&server, del);
+                }
                 crate::session_menu::unread::set(s, &server, id, false);
                 crate::notifications::seen(s, id);
                 crate::session_menu::preferences::forget(s, &server, id);
@@ -156,7 +158,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 }
             } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
                 let server = crate::servers::runtime::active(s).clone();
-                moved = s.on_server_inbox_removed(&server, id, &[], true, tx);
+                (moved, pruned) = s.on_server_session_archived(&server, id, tx);
             }
             if moved || pruned { *need_heard_check = true; }
             // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
@@ -288,7 +290,7 @@ fn settled(s: &mut App, ticket: Ticket, result: Result<Option<SessionInfo>, open
 
 /// One reply to this window's own reads and writes.
 pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
-    let link_changed = !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::Inbox { result: Err(_), .. } | Incoming::ProjectOpenFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. })
+    let link_changed = !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::Inbox { result: Err(_), .. } | Incoming::ProjectOpenFailed { .. } | Incoming::WorktreesFailed { .. } | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. })
         && reconnect::heard(s);
     match m {
         Incoming::Sessions { sessions: list, epoch } => {
@@ -348,7 +350,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                     let cost_changed = old.cost.to_bits() != info.cost.to_bits();
                     let any = meta || cost_changed || !crate::session_cost::session_info_eq(old, &info);
                     if any {
-                        let same_lineage = old.parent == info.parent && old.directory == info.directory;
+                        let same_lineage = old.parent == info.parent && old.directory == info.directory && old.project == info.project;
                         let old_cost = old.cost;
                         let new_cost = info.cost;
                         let same_cost = !cost_changed;
@@ -542,7 +544,17 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             Ok(items) => return s.settle_inbox_read(&session, since, Some(&items), tx) || link_changed,
             Err(e) => { s.settle_inbox_read(&session, since, None, tx); failed(s, e, tx); }
         },
-        Incoming::Worktrees { project, directories, managed } => s.worktrees_listed(project, directories, managed),
+        Incoming::Worktrees { project, directories, managed } => {
+            if s.worktrees_listed(project, directories, managed) {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        }
+        Incoming::WorktreesFailed { project, error } => {
+            if crate::projects::home::note_worktrees_listed(s, &project, false) {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            failed(s, error, tx);
+        }
         Incoming::Branches { directory, search, generation, result } => return s.branches_listed(&directory, &search, generation, result.ok()),
         Incoming::InterruptAcknowledged { session, attempt, interrupted } => {
             stop::acknowledged(s, &session, attempt, interrupted);
