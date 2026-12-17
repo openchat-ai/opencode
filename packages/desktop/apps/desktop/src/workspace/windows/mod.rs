@@ -18,6 +18,8 @@ use rune::{AppHandle, WindowHandle};
 use crate::App;
 
 pub mod close;
+#[cfg(target_arch = "wasm32")]
+mod legacy_web;
 #[cfg(not(target_arch = "wasm32"))]
 mod life;
 mod open;
@@ -46,7 +48,7 @@ pub use shown::{
 };
 pub(crate) use shown::{
     any_other_live_window, any_other_window_page_work_in_flight, any_window_settings_open,
-    other_windows_all_shown, other_windows_use_server,
+    other_windows_all_shown, other_windows_all_shown_scoped, other_windows_use_server, session_shown_servers,
 };
 
 /// Persistent frame key and window id for the singleton popped-out Settings window
@@ -384,6 +386,16 @@ pub(super) fn active_or_pending_ids() -> Vec<String> {
     push_unique(&mut out, opening);
     push_unique(&mut out, rest);
     out
+}
+
+/// Whether any window other than `exclude_id` is open, opening, kept for relaunch, or deferred at launch.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn has_other_windows(_exclude_id: &str) -> bool { false }
+
+/// Whether any window other than `exclude_id` is open, opening, kept for relaunch, or deferred at launch.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_other_windows(exclude_id: &str) -> bool {
+    active_or_pending_ids().iter().any(|id| id.as_str() != exclude_id)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

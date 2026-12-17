@@ -26,14 +26,8 @@ pub(crate) const ACTIVE: &str = "shell-active";
 /// element across a layout switch. A card on the Working shelf has its own, so a prompt that moves
 /// the card between the list and the shelf doesn't fly it across the sidebar: it leaves one and
 /// enters the other in place, on [`place_change`]. The tab takes its card's.
-pub(crate) fn active_flight(id: &str, on_shelf: bool) -> String {
-    if on_shelf { format!("{ACTIVE}-shelf-{id}") } else { format!("{ACTIVE}-{id}") }
-}
-
-/// How an Inbox card enters and leaves the list or the Working shelf (`view::inbox`): it shrinks
-/// out of one and grows into the other, each where it stands, as its row closes and opens.
-pub(crate) fn place_change(reduced_motion: bool) -> rune::Transition {
-    if reduced_motion { rune::Transition::none() } else { rune::Transition::scale(0.9) }
+pub(crate) fn active_flight(id: &str) -> String {
+    format!("{ACTIVE}-{id}")
 }
 
 /// A draft tab's pencil, drawn inline in `DraftTabItem` (not the catalog's `edit`).
@@ -43,8 +37,7 @@ pub(crate) static DRAFT_PENCIL: Icon = Icon {
     body: r#"<path d="M9.00002 13.5H14M2.60419 10.9167V13.3958H5.08335L13.3959 5.08333L10.9167 2.60416L2.60419 10.9167Z" stroke="currentColor"/>"#,
 };
 
-
-/// What Consolidated's Group tabs and Customize add to a strip (`TabStripSection`,
+/// What navigation groups add to a strip (`TabStripSection`,
 /// `tab-strip.tsx:642-658`, `tabLabel`, `tab-strip.tsx:1027`): what stands between its tabs,
 /// which of them a header names, and optional faint trailing labels on vertical tabs.
 #[derive(Default)]
@@ -165,7 +158,6 @@ pub(super) struct StripCtx<'a> {
     pub switching: bool,
     pub spring: Option<Spring>,
     pub routed_session: Option<(&'a opencode_kit::servers::ServerKey, &'a str)>,
-    pub routed_on_shelf: bool,
     pub show_hints: bool,
     pub sel_on: bool,
     pub sel_mod: bool,
@@ -185,7 +177,7 @@ pub(crate) fn tab_strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation
     tab_strip_filtered(s, p, key, orientation, viewport, trailing, &all, Sections::default())
 }
 
-/// [`tab_strip`] over a subset of tab indices (e.g. unpinned top tabs under Consolidated), keeping
+/// [`tab_strip`] over a subset of tab indices (e.g. unpinned top tabs under Tabs), keeping
 /// `strip_laid_out` tracking intact for tear-out positioning and cross-window drops.
 pub(crate) fn tab_strip_filtered(
     s: &App,
@@ -200,16 +192,10 @@ pub(crate) fn tab_strip_filtered(
     strip(s, p, key, orientation, viewport, trailing, indices, false, sections, true)
 }
 
-/// A side strip of only the tabs at `indices` (in `s.tabs`), as the Customize sidebar's sections
-/// draw theirs (`verticalTabStrip(…, grouped)`, `sidebar-customized.tsx`). A drag reorders them
-/// among themselves; `hide_avatars` drops their project avatars under a project's header.
-pub(crate) fn section_strip(s: &App, p: &Pal, key: &str, indices: &[usize], hide_avatars: bool) -> El {
-    strip(s, p, key, TabOrientation::Vertical, None, None, indices, hide_avatars, Sections::default(), false)
-}
-
-/// The side strip of Consolidated's tabs under Group tabs
-/// (`shell/titlebar/auto-tab-sections.tsx:197-204`, anomalyco/opencode#66350): every group's
-/// shown tabs in one list, each group's header before its first tab (`tab-strip.tsx:1052-1073`).
+/// A vertical side strip of `indices` (in `s.tabs`) partitioned by optional `sections` breaks
+/// (e.g. manual group headers and the ungrouped-tabs barrier). Keeping every section in one
+/// `TabStrip` lets all side tabs share `App.gestures.tab_drag` without sibling drag-state
+/// reconciliation cancelling drags; `TabStrip` prevents drags from crossing break boundaries.
 pub(crate) fn grouped_strip(s: &App, p: &Pal, key: &str, indices: &[usize], sections: Sections) -> El {
     strip(s, p, key, TabOrientation::Vertical, None, None, indices, false, sections, false)
 }
@@ -225,7 +211,6 @@ pub(super) struct TabMeta<'a> {
     pub marked: bool,
     pub menu_open: bool,
     pub routed: bool,
-    pub on_shelf: bool,
 }
 
 fn compute_tab_meta<'a>(
@@ -252,8 +237,7 @@ fn compute_tab_meta<'a>(
     let has_draft = !draft && super::sidebar::pins::session_has_draft(s, &t.server, &t.id, is_active);
     let routed =
         !draft && ctx.routed_session.is_some_and(|(server, root)| *server == t.server && root == t.id);
-    let on_shelf = routed && ctx.routed_on_shelf;
-    TabMeta { face, target: tgt, mark, muted, has_draft, marked, menu_open, routed, on_shelf }
+    TabMeta { face, target: tgt, mark, muted, has_draft, marked, menu_open, routed }
 }
 
 /// Checks whether a cross-window drag is hovering over `tab_drag` without cloning an idle
@@ -338,7 +322,7 @@ fn strip_memo_ver(
             m.face.title.as_ref(),
             m.face.dir,
             project_key,
-            (m.mark, m.muted, m.has_draft, m.marked, m.menu_open, m.routed, m.routed.then_some(m.on_shelf)),
+            (m.mark, m.muted, m.has_draft, m.marked, m.menu_open, m.routed),
         )
             .hash(&mut h);
     }
@@ -399,17 +383,6 @@ fn strip(
         Route::Session { id: r, server } => Some((server, s.root_of(r))),
         _ => None,
     };
-    let routed_tab_present = routed_session.is_some_and(|(srv, root)| {
-        active_index
-            .and_then(|pos| indices.get(pos).and_then(|&ti| tabs_ref.get(ti)))
-            .is_some_and(|t| !t.is_draft() && t.server == *srv && t.id.as_str() == root)
-            || indices
-                .iter()
-                .filter_map(|&i| tabs_ref.get(i))
-                .any(|t| !t.is_draft() && t.server == *srv && t.id.as_str() == root)
-    });
-    let routed_on_shelf = routed_tab_present
-        && routed_session.is_some_and(|(srv, root)| s.inbox_on_shelf(srv, root));
     let tab_drag = &*s.gestures.tab_drag;
     let incoming_active = tab_drag_incoming_active(s, tab_drag);
     let drag_moving = matches!(
@@ -453,7 +426,7 @@ fn strip(
     });
     let gate = can_memo_strip.then(|| {
         cache::gate_key(
-            s, tabs_ver, menu_owner_idx, routed_on_shelf, settings_open, vertical, track_layout,
+            s, tabs_ver, menu_owner_idx, settings_open, vertical, track_layout,
             viewport_bits, has_trailing, keymap_ver, width_lock_bits, sidebar_w_bits, pal_key,
             icons_ver, scale_bits, locale_id, active_index, switching, spring, show_hints, sel_on,
             sel_mod, sel_active, hide_avatars, can_tear, touch_controls, hover_none,
@@ -485,7 +458,7 @@ fn strip(
         // Treat `drag_active` as true only once dragging actually moves (`Dragging`/`Dropping` or
         // incoming cross-window drag), while passing `drag_pressed` separately so `slot_ver`
         // invalidates when Rune's `tab_strip` switches motion springs between `REFLOW` and `SNAP`.
-        drag_active: drag_moving, drag_pressed, switching, spring, routed_session, routed_on_shelf, show_hints,
+        drag_active: drag_moving, drag_pressed, switching, spring, routed_session, show_hints,
         sel_on, sel_mod, sel_active, can_tear, touch_controls, hover_none, heard: s.browser_heard_stamp(),
     };
     let (metas, strip_ver) = if let Some(ver) = cached_strip_ver {
@@ -535,6 +508,8 @@ fn strip(
             .collect();
         let order: std::rc::Rc<[usize]> = indices.into();
         let order_for_tabs = std::rc::Rc::clone(&order);
+        let break_plan = break_plan.map(std::rc::Rc::new);
+        let break_plan_for_tabs = break_plan.as_ref().map(std::rc::Rc::clone);
         let bare = sections.bare;
         let labels = sections.labels;
         let nav_ids_for_tabs = std::rc::Rc::clone(&nav_ids);
@@ -566,7 +541,7 @@ fn strip(
                     hide_avatars || bare.get(index).copied().unwrap_or(false),
                     label,
                     shortcuts.as_deref().and_then(|v| v[index]),
-                    break_plan.as_ref().map(|bp| bp.for_tab(index)),
+                    break_plan_for_tabs.as_deref().map(|bp| bp.for_tab(index)),
                     ctx,
                 )
             })
@@ -606,7 +581,19 @@ fn strip(
                 s.preview_hover(id, inside, tx);
             })
             .on_reorder(move |s: &mut App, r, _| {
-                s.reorder_visible_tabs(&order, r.from, r.to);
+                if r.from >= order.len() || r.to >= order.len() || r.from == r.to {
+                    return;
+                }
+                if let Some(bp) = break_plan.as_deref() {
+                    let lane = bp.for_tab(r.from);
+                    let (lo, hi) = (lane.lane_start.min(order.len()), lane.lane_end.min(order.len()));
+                    if !(lo..hi).contains(&r.from) || !(lo..hi).contains(&r.to) {
+                        return;
+                    }
+                    s.reorder_visible_tabs(&order[lo..hi], r.from - lo, r.to - lo);
+                } else {
+                    s.reorder_visible_tabs(&order, r.from, r.to);
+                }
             });
         if !sel_mod {
             strip = strip.drag_state(&s.gestures.tab_drag, |s: &mut App| &mut s.gestures.tab_drag);
@@ -646,15 +633,6 @@ fn strip(
         Some(ver) => rune::memo(key, ver, build),
         None => build(),
     }
-}
-
-/// A draft tab's 16×16 leading face (`DraftTabItem` in `tab-nav.tsx`, #63089): the pencil icon at
-/// rest, snapping immediately to the `1..=9` shortcut keycap while Mod is held.
-pub(crate) fn draft_avatar(p: &Pal, active: bool, shortcut: usize, show_hints: bool) -> El {
-    if show_hints {
-        return crate::icons::shortcut_badge(p, shortcut);
-    }
-    icon(&DRAFT_PENCIL, 16.0).key("tab-icon-face").color(if active { p.icon } else { p.icon_muted })
 }
 
 /// What a tab's menu and rename act on: its session (or draft) on its own server, whichever one
