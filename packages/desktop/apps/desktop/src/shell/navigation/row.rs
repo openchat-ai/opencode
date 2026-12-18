@@ -5,13 +5,14 @@ use opencode_feature_settings::new_navigation::RowAction;
 use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
-use rune::{Color, El, GrowthSpec, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::row_actions::{ArchiveAction, ROW_END_PAD, actions_clear, inline_actions, open_session_menu, visible_action_count};
+use super::row_actions::{ArchiveAction, ROW_END_PAD, STATUS_OVERHANG, actions_clear, inline_actions, open_session_menu, visible_action_count};
 use super::view_model::{DraftRow, NavServer, Row, Section, SectionHeading, SessionRow, Status, SubagentAction, SubagentMore, SubagentView};
 use crate::App;
 use crate::session_menu::{Spot, Target};
+use crate::view::sidebar::row_motion::{self, GLIDE};
 use crate::view::sidebar::section_head::{FADE, fade};
 use crate::view::{INSTANT, UI_MED};
 
@@ -19,20 +20,22 @@ mod design;
 mod items;
 mod nesting;
 
-pub(super) use design::{Design, Shown};
-use design::{server_tag, time_label};
+pub(crate) use design::{Design, LINE_GAP, Shown, TWO_LINE_H};
 use items::{SUB_META, session_project, status_mark};
 use nesting::{Nesting, guides, nesting_of, row_start, stem};
 
-pub(super) const ROW_GAP: f32 = 2.0;
+/// Side tabs' rows sit 3 pt apart (`SLOT_H`, `sections/model.rs`); Recent's match.
+pub(super) const ROW_GAP: f32 = 3.0;
 /// An unread session's title (`.unread .title` in the row designs).
-const UNREAD_TITLE: TextStyle = TextStyle::new(13.0, 595.0).lh(16.0).tracking(-0.04);
+/// Side tabs' title (`view/sidebar/sections/row.rs`): medium weight at normal tracking.
+const TITLE: TextStyle = UI_MED.tracking(0.0);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_row(
     s: &App,
     p: &Pal,
     r: &Row,
+    selected: bool,
     next_depth: Option<usize>,
     pos: usize,
     size: usize,
@@ -43,9 +46,9 @@ pub(super) fn render_row(
     actions: &[RowAction],
 ) -> El {
     let el = match r {
-        Row::Draft(d) => render_draft_row(s, p, d, pos, size),
+        Row::Draft(d) => render_draft_row(s, p, d, selected, pos, size),
         Row::Session(sr) => {
-            let row_el = render_session_row(s, p, sr, next_depth, pos, size, shown, servers, under_project, under_server, actions);
+            let row_el = render_session_row(s, p, sr, selected, next_depth, pos, size, shown, servers, under_project, under_server, actions);
             if sr.more.is_empty() {
                 row_el
             } else {
@@ -60,20 +63,18 @@ pub(super) fn render_row(
             }
         }
     };
-    // A row that changes status section, or crosses between the pinned block and the list,
-    // mounts under a new key: it flies from where it was drawn on the list's growth spring
-    // rather than fading out and in. A row new to the list slides down into its slot as the
-    // slot grows open. Reduce Motion turns both into Rune's short fade in place.
-    el.matched(["nav-fly-", r.uid()].concat())
-        .matched_crop()
-        .matched_motion(GrowthSpec::default().spring)
-        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+    // Every move, between sections, to or from the pins, or a jump within a section, mounts the
+    // row under a new key: it fades out where it was and in where it lands, as Manual's rows do
+    // (`row_motion`), while its slots fold.
+    el.transition(row_motion::fade(*s.appearance_state.reduced_motion))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_section_rows(
     s: &App,
     p: &Pal,
     sec: &Section,
+    selected: Option<&str>,
     shown: Shown,
     servers: &[NavServer],
     actions: &[RowAction],
@@ -81,21 +82,31 @@ pub(super) fn render_section_rows(
     let under_project = matches!(sec.heading, Some(SectionHeading::Project { .. }));
     let under_server = matches!(sec.heading, Some(SectionHeading::Server { .. }));
     let size = sec.rows.len();
-    let mut list = col().w_full().gap(ROW_GAP).growth(GrowthSpec::default());
+    let mut list = col().w_full().gap(ROW_GAP).growth(GrowthSpec { spring: GLIDE, ..GrowthSpec::default() });
     for (idx, r) in sec.rows.iter().enumerate() {
         let next_depth = sec.rows.get(idx + 1).and_then(|n| match n {
             Row::Session(sr) => Some(sr.depth),
             Row::Draft(_) => None,
         });
-        list = list.child(render_row(s, p, r, next_depth, idx + 1, size, shown, servers, under_project, under_server, actions));
+        let row_el = render_row(s, p, r, selected == Some(r.selection_key()), next_depth, idx + 1, size, shown, servers, under_project, under_server, actions);
+        list = list.child(slot(s, el().key(r.vkey(&sec.id)).w_full().child(row_el)));
     }
     list
 }
 
-fn render_draft_row(s: &App, p: &Pal, d: &DraftRow, pos: usize, size: usize) -> El {
+/// A row's place in a growth stack (the list's virtual rows, the Running shelf). The row inside
+/// keeps its full height, so a row fading in arrives whole rather than cropped to a place that is
+/// still opening. The place folds open and shut on `GLIDE` with no hold, so the place a row
+/// leaves closes as the one it lands in opens, and the rows between glide. A folding section's
+/// rows wipe shut or open as Manual's do (`row_motion::fold`).
+pub(super) fn slot(s: &App, wrap: El) -> El {
+    wrap.fold_glide(GLIDE).transition(row_motion::fold(*s.appearance_state.reduced_motion))
+}
+
+fn render_draft_row(s: &App, p: &Pal, d: &DraftRow, selected: bool, pos: usize, size: usize) -> El {
     // Keep the fixed-height wrapper on both selected and inactive rows so `nav-draft-{id}` keeps one path.
     let wrap = col().key(format!("nav-draft-wrap-{}", d.draft.id)).w_full().h(28.0);
-    if d.selected
+    if selected
         && !s.settings_open()
         && let Some(slot) = s.kernel.slots.try_untracked(&crate::view::COMPOSER_EDITOR_REGION)
     {
@@ -109,7 +120,7 @@ fn render_draft_row(s: &App, p: &Pal, d: &DraftRow, pos: usize, size: usize) -> 
         });
     }
     let title = crate::tabs::draft_title(Some(&d.draft.preview));
-    wrap.child(render_draft_row_inner(p, d.uid.as_str(), d.draft.id.as_ref(), title, d.selected, pos, size))
+    wrap.child(render_draft_row_inner(p, d.uid.as_str(), d.draft.id.as_ref(), title, selected, pos, size))
 }
 
 fn render_draft_row_inner(p: &Pal, uid: &str, id: &str, title: String, selected: bool, pos: usize, size: usize) -> El {
@@ -147,8 +158,8 @@ fn render_draft_row_inner(p: &Pal, uid: &str, id: &str, title: String, selected:
             .on_press(move |s: &mut App, tx: &mut Tx| s.select_tab(&uid, tx))
             .child(icon(&ic::EDIT, 14.0).color(p.icon_muted))
             .child(
-                // Draft rows match session rows: medium weight, muted idle and text selected.
-                fade(text(title).font(UI_MED).color(if selected { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0), UI_MED)
+                // Draft rows match session rows: faint idle and text selected.
+                fade(text(title).font(TITLE).color(if selected { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0), TITLE)
                     .dir(rune::Direction::Auto),
             )
     })
@@ -220,6 +231,7 @@ fn render_session_row(
     s: &App,
     p: &Pal,
     sr: &SessionRow,
+    selected: bool,
     next_depth: Option<usize>,
     pos: usize,
     size: usize,
@@ -238,12 +250,12 @@ fn render_session_row(
     let target_mark = Target::on(&info.server, &info.id, Spot::Row);
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target_mark);
     let muted = crate::session_menu::preferences::muted(&info.server, &info.id);
-    let has_draft = crate::view::sidebar::pins::session_has_draft(s, &info.server, &info.id, sr.selected);
+    let has_draft = crate::view::sidebar::pins::session_has_draft(s, &info.server, &info.id, selected);
     let sel_key = format!("nav:{}", sr.session.key);
     let multi_selected = crate::view::sidebar::selection::is_selected(s, &sel_key);
     let hover_none = session_view::style::hover_none();
     let age_label = design.shows_time().then(|| short_age(s.now_minute_ms(), info.activity));
-    let project_ref = (tile || design == Design::Project).then(|| session_project(s, sr)).flatten();
+    let project_ref = tile.then(|| session_project(s, sr)).flatten();
     let project_key = project_ref
         .as_deref()
         .map(|pr| (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str()));
@@ -271,7 +283,7 @@ fn render_session_row(
             (&*info.key, &*info.uid, info.server.as_str(), info.id.as_str(), info.parent_id.as_deref(), &*info.title),
             (&*info.directory, info.project_id.as_deref(), &*info.project_name, project_key),
             (info.running_children, info.status, info.activity, info.archived, info.hidden),
-            (sr.status, sr.depth, sr.subagents, sr.pinned, sr.selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
+            (sr.status, sr.depth, sr.subagents, sr.pinned, selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
             (drag_offset.to_bits(), drag_lifted),
             (pos, size, under_project, under_server, marked, muted, has_draft, multi_selected, heard),
             (design, actions, server_label.as_deref(), age_label.as_deref()),
@@ -297,77 +309,90 @@ fn render_session_row(
         );
         let uid_menu = sr.uid().to_owned();
         let act_menu = info.activity;
-        let act_count = visible_action_count(sr, actions);
-        let end_clear = actions_clear(act_count);
+        let act_count = visible_action_count(&super::row_actions::ActionRow::of(sr), actions);
+        // The actions take the status column's place, ending on it, and cover the time column
+        // beside it; the title only gives way to whatever reaches past those.
+        let mark = match sr.status {
+            Status::Idle if muted => Some(crate::view::sidebar::pins::muted_mark(p)),
+            st => status_mark(p, st),
+        };
+        // A draft takes the status column when there's no mark, as side tabs' rows do.
+        let draft_beside = has_draft && mark.is_some();
+        let trail = 16.0 + if draft_beside { 22.0 } else { 0.0 };
+        let end_clear = (actions_clear(act_count) - STATUS_OVERHANG - trail - 6.0).max(0.0);
         let always_show_actions = act_count > 0 && (marked || hover_none);
         let hover_actions = act_count > 0 && !always_show_actions;
-        let inline = inline_actions(p, sr, actions, always_show_actions, design.lane_h());
-        let highlighted = sr.selected || multi_selected;
-        // The title is in the text colour while current, a little brighter and heavier when unread,
-        // and muted otherwise.
+        let inline = inline_actions(p, sr, actions, always_show_actions, 16.0);
+        let highlighted = selected || multi_selected;
+        // As side tabs: the text colour while current, faint otherwise; unread a step brighter.
         let unread = sr.status == Status::Unread;
         let title_color = match () {
             _ if sr.archived => p.faint,
             _ if highlighted => p.text,
-            _ if unread => p.icon,
-            _ => p.muted,
+            _ if unread => p.muted,
+            _ => p.faint,
         };
         let meta = if highlighted { p.muted } else { p.faint };
-        let title_font = if unread { UNREAD_TITLE } else { UI_MED };
+        let title_font = TITLE;
         let lane = |hovered: bool| {
-            // The server tag gives way to the actions on hover but keeps its room.
-            let tag = server_label.as_deref().filter(|_| design == Design::Server).map(|name| {
-                let tag = server_tag(p, name);
-                if hovered { tag.opacity(0.0) } else { tag }
-            });
             let label = text(title.clone()).font(title_font).color(title_color).grow(1.0).shrink().min_w(0.0).dir(rune::Direction::Auto);
             // Under the actions the title keeps its full-width layout and fades out at the lane's
             // end before them, as side tabs' rows do (`sections/row.rs`).
-            let title_el = if hovered && tag.is_none() {
+            let title_el = if hovered {
                 row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y()
                     .clip_fade_x_linear(0.0, FADE).child(label.truncate_fade_width(0.0).mr(-end_clear))
             } else {
                 fade(label, title_font)
             };
-            row().w_full().h(design.lane_h()).center_y().child(title_el).children(tag)
+            row().w_full().h(16.0).center_y().child(title_el)
         };
         // The title's lane: the actions overlay its end, so the title fades out left of them while
         // the time and status columns stay put. On hover `rest` fades out under a copy inset by
         // `end_clear`, a zero-rebuild swap that never shifts the row.
-        let space = el().key("space").grow(1.0).shrink().min_w(0.0).h(design.lane_h());
-        let space = if hover_actions {
+        let space = el().key("space").grow(1.0).shrink().min_w(0.0).h(16.0);
+        let space = if hover_actions && end_clear > 0.0 {
             space
                 .child(lane(false).key("rest").group_opacity(1.0, 0.0))
                 .child(lane(true).key("hovered").pin(Some(0.0), Some(0.0), Some(end_clear), Some(0.0)).a11y_hidden().group_opacity(0.0, 1.0))
-        } else if always_show_actions {
+        } else if always_show_actions && end_clear > 0.0 {
             space.child(lane(true).pr(end_clear))
         } else {
             space.child(lane(false))
-        }
-        .children(inline);
+        };
         // Status sits in one column at the row's end, on the first line: the activity ring while
         // working, a dot when unread (blue), waiting on you (yellow) or failed (red), or the muted
-        // bell. Every row reserves it, and hover actions never cover it.
-        let mark = match sr.status {
-            Status::Idle if muted => Some(crate::view::sidebar::pins::muted_mark(p)),
-            st => status_mark(p, st),
-        };
+        // bell. Every row reserves it; on hover the actions replace it and the time beside it.
         let line1 = row()
             .key("line1")
             .w_full()
             .gap(6.0)
             .center_y()
             .child(space)
-            .children(has_draft.then(|| el().key("nav-row-draft").size(16.0, 16.0).center().child(crate::view::sidebar::pins::draft_mark(p))))
-            .children(age_label.as_deref().filter(|_| design.time_column()).map(|age| time_label(age, meta)))
-            .child(el().key("nav-row-status").size(16.0, 16.0).center().children(mark));
-        let line2 = design.second_line(p, &info.project_name, server_label.as_deref(), meta);
+            .child({
+                // Never shrinks: a long title squeezing it moved the title's end under the actions.
+                let trail = row()
+                    .key("trail")
+                    .gap(6.0)
+                    .center_y()
+                    .children(draft_beside.then(|| el().key("nav-row-draft").size(16.0, 16.0).center().child(crate::view::sidebar::pins::draft_mark(p))))
+                    .child(el().key("nav-row-status").size(16.0, 16.0).center().children(match mark {
+                        Some(mark) => Some(mark),
+                        None if has_draft => Some(crate::view::sidebar::pins::draft_mark(p)),
+                        None => None,
+                    }));
+                match () {
+                    _ if always_show_actions => trail.opacity(0.0),
+                    _ if hover_actions => trail.group_opacity(1.0, 0.0),
+                    _ => trail,
+                }
+            })
+            .children(inline);
+        let line2 = design.second_line(p, &info.project_name, server_label.as_deref(), age_label.as_deref(), meta);
         let hidden = sr.hidden_until_reply.then(|| fade(text(t!("navigation.archived.hidden")).font(SUB_META).color(p.faint), SUB_META));
         let stack = col().grow(1.0).shrink().min_w(0.0).gap(design.line_gap()).child(line1).children(line2).children(hidden);
         let leading = tile.then(|| {
             el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project_ref.as_deref(), &info.project_name))
         });
-        let gutter = age_label.as_deref().filter(|_| design == Design::All).map(|age| time_label(age, meta));
 
         let (sel_press, sel_ctx) = (sel_key.clone(), sel_key);
         let uid_press = sr.uid().to_owned();
@@ -375,7 +400,7 @@ fn render_session_row(
             .key(row_key.clone())
             .role("button")
             .label(title)
-            .focus_selected(sr.selected)
+            .focus_selected(selected)
             .position_in_set(pos, size)
             .w_full()
             .min_h(h)
@@ -417,7 +442,6 @@ fn render_session_row(
                 open_session_menu(s, &srv_menu, &id_menu, &uid_menu, act_menu, pinned, archived, archive_action, press, tx);
             })
             .children(leading)
-            .children(gutter)
             .child(stack)
             .children(heard.map(|tab| crate::view::sidebar::pins::speaker_mark(p, tab)))
             .children(sr.subagents.map(|view| subagent_toggle(p, sr, view)));
@@ -472,15 +496,12 @@ fn pinned_drag(row_el: El, uid: &str, offset: f32, lifted: bool) -> El {
     if lifted {
         row_el.raise().offset_motion(rune::Anim::INSTANT)
     } else {
-        row_el.offset_motion(PIN_GLIDE)
+        row_el.offset_motion(GLIDE)
     }
 }
 
-/// The spring rows step aside on (`view/sidebar/sections` `GLIDE`).
-const PIN_GLIDE: rune::Spring = rune::Spring::new(0.26, 0.0);
-
 /// A row's age with no "ago": "now", then "5m", "2h", "3d", "2w", "4mo", "1y".
-fn short_age(now: i64, then: i64) -> String {
+pub(crate) fn short_age(now: i64, then: i64) -> String {
     let s = (now - then).div_euclid(1000);
     let (m, h, d) = (s.div_euclid(60), s.div_euclid(3600), s.div_euclid(86_400));
     match () {

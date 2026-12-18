@@ -173,6 +173,9 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
             tx.animated();
+            if let crate::Source::Live { server, .. } = Tracked::untracked(&s.source) {
+                server.invalidate_inflight_gets();
+            }
             let active_server = crate::servers::runtime::active(s).clone();
             // Match official `case "server.connected"` (`packages/client/src/solid/data.ts:706-745`):
             // keep brief transient reconnects lean via `ensure_active` (retrying only missing/failed
@@ -192,6 +195,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             s.windows_forgotten();
             crate::session::media::invalidate(s, None);
+            crate::start_location::ask(s);
             crate::location_missing::reconnected(s, tx);
             s.sidebar_inbox.branches.reconnected(&active_server);
             // Re-fetch slash commands and mention catalogs after reconnect (`packages/client/src/solid/data.ts:2541-2544`).
@@ -277,7 +281,6 @@ fn settled(s: &mut App, ticket: Ticket, result: Result<Option<SessionInfo>, open
         TicketKind::Fork => fork::settled(s, attempt, result, tx),
         TicketKind::Inbox => s.queue_settled(session, attempt, result.map(|_| ()).map_err(Some), Some(tx)),
         TicketKind::View => crate::session_viewed::settled(s, session, attempt, result),
-        TicketKind::TakeBack => crate::rewind::take_back::settled(s, session, attempt, result.is_ok()),
     }
 }
 

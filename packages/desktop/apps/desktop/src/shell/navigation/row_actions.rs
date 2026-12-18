@@ -1,7 +1,7 @@
 //! Inline row action buttons and session context menu for New navigation rows
 //! (`packages/app/src/shell/navigation/row-actions.tsx`, `opencode#67793`).
 
-use opencode_feature_settings::new_navigation::RowAction;
+use opencode_feature_settings::new_navigation::{HideAction, RowAction};
 use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
@@ -14,10 +14,12 @@ use crate::App;
 use crate::session_menu::{Spot, Target};
 use crate::tabs::pins::{self, PinRef};
 
-const ACTION_BTN: f32 = 22.0;
-const ACTION_GAP: f32 = 2.0;
+pub(crate) const ACTION_BTN: f32 = 22.0;
+pub(crate) const ACTION_GAP: f32 = 2.0;
 const ACTION_CLEAR_GAP: f32 = 4.0;
 pub(super) const ROW_END_PAD: f32 = 6.0;
+/// The last action centres on the 16 pt status column, so it reaches this far past it.
+pub(super) const STATUS_OVERHANG: f32 = (ACTION_BTN - 16.0) * 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArchiveAction {
@@ -39,18 +41,44 @@ impl ArchiveAction {
     }
 }
 
-fn action_visible(sr: &SessionRow, act: RowAction) -> bool {
+/// The session an action button acts on: a Recent row's, or a side tab's in the Sidebar sorted by Manual.
+pub(crate) struct ActionRow<'a> {
+    pub server: &'a opencode_kit::servers::ServerKey,
+    pub id: &'a str,
+    pub uid: &'a str,
+    pub activity: i64,
+    pub pinned: bool,
+    pub unread: bool,
+    /// Neither archived nor shown again from the archive: Hide applies.
+    pub hideable: bool,
+}
+
+impl<'a> ActionRow<'a> {
+    pub(super) fn of(sr: &'a SessionRow) -> Self {
+        Self {
+            server: &sr.session.server,
+            id: sr.session.id.as_str(),
+            uid: sr.uid(),
+            activity: sr.session.activity,
+            pinned: sr.pinned,
+            unread: sr.status == Status::Unread,
+            hideable: !sr.archived && !sr.session.archived,
+        }
+    }
+}
+
+fn action_visible(row: &ActionRow<'_>, act: RowAction) -> bool {
     match act {
-        RowAction::HideUntilReply => !sr.archived && !sr.session.archived,
+        RowAction::HideUntilReply => row.hideable,
         RowAction::Pin | RowAction::MarkRead => true,
     }
 }
 
-pub(super) fn visible_action_count(sr: &SessionRow, actions: &[RowAction]) -> usize {
-    actions.iter().filter(|&&a| action_visible(sr, a)).count()
+pub(crate) fn visible_action_count(row: &ActionRow<'_>, actions: &[RowAction]) -> usize {
+    actions.iter().filter(|&&a| action_visible(row, a)).count()
 }
 
-pub(super) fn actions_clear(count: usize) -> f32 {
+pub(crate) fn actions_clear(count: usize) -> f32 {
     if count == 0 { 0.0 } else { count as f32 * ACTION_BTN + (count - 1) as f32 * ACTION_GAP + ACTION_CLEAR_GAP }
 }
 
@@ -130,25 +158,28 @@ pub(crate) fn apply_hide(s: &mut App, server: &opencode_kit::servers::ServerKey,
 }
 
 pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], always_show: bool, lane_h: f32) -> Option<El> {
+    // Pin out of flow at the end of the first line, the last button centred on the status column,
+    // so 22 pt buttons never grow the row or move the columns they cover.
+    let pinned = action_bar(p, &ActionRow::of(sr), actions)?.pin(None, Some((lane_h - ACTION_BTN) * 0.5), Some(-STATUS_OVERHANG), None);
+    Some(if always_show { pinned } else { pinned.group_opacity(0.0, 1.0) })
+}
+
+/// The enabled actions' buttons in a row, laid out in flow for the caller to place.
+pub(crate) fn action_bar(p: &Pal, target: &ActionRow<'_>, actions: &[RowAction]) -> Option<El> {
     let mut bar = row().key("nav-actions").gap(ACTION_GAP).center_y();
     let mut count = 0usize;
     for &act in actions {
-        if !action_visible(sr, act) {
+        if !action_visible(target, act) {
             continue;
         }
         count += 1;
-        let (srv, id, activity, pinned) = (
-            sr.session.server.clone(),
-            sr.session.id.clone(),
-            sr.session.activity,
-            sr.pinned,
-        );
+        let (srv, id, activity, pinned) = (target.server.clone(), target.id.to_owned(), target.activity, target.pinned);
         let (glyph, label) = match act {
             RowAction::Pin => (&PIN, if pinned { t!("navigation.rowAction.undo.pin") } else { t!("navigation.rowAction.pin") }),
-            RowAction::MarkRead => (&ic::CHECK, if sr.status == Status::Unread { t!("navigation.rowAction.markRead") } else { t!("navigation.rowAction.undo.markRead") }),
+            RowAction::MarkRead => (&ic::CHECK, if target.unread { t!("navigation.rowAction.markRead") } else { t!("navigation.rowAction.undo.markRead") }),
             RowAction::HideUntilReply => (&EYE_OFF, t!("rune.navigation.rowAction.hide")),
         };
-        let btn_key = format!("nav-act-{}-{}", act.name(), sr.uid());
+        let btn_key = format!("nav-act-{}-{}", act.name(), target.uid);
         let anchor = btn_key.clone();
         let btn = el()
             .key(btn_key)
@@ -174,6 +205,10 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
                         let cmd = if crate::session_menu::unread::manual(s, &srv, &id) { "read" } else { "unread" };
                         crate::session_menu::run(s, &target, cmd, tx);
                     }
+                    RowAction::HideUntilReply if s.settings.new_navigation.hide_action != HideAction::Ask => {
+                        let picked = format!("hide:{}", s.settings.new_navigation.hide_action.name());
+                        apply_hide(s, &srv, &id, activity, &picked, tx);
+                    }
                     RowAction::HideUntilReply => {
                         let (srv, id) = (srv.clone(), id.clone());
                         let menu = hide_menu(t!("rune.navigation.rowAction.hide"), false);
@@ -192,13 +227,7 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
             .child(icon(glyph, 13.0).color(p.icon_muted));
         bar = bar.child(btn);
     }
-    if count == 0 {
-        return None;
-    }
-    // Pin out of flow at the end of the title's lane, centred on it, so 22 pt buttons never grow
-    // the row and the time and status columns beside the lane stay in place.
-    let pinned = bar.pin(None, Some((lane_h - ACTION_BTN) * 0.5), Some(0.0), None);
-    Some(if always_show { pinned } else { pinned.group_opacity(0.0, 1.0) })
+    (count > 0).then_some(bar)
 }
 
 #[allow(clippy::too_many_arguments)]

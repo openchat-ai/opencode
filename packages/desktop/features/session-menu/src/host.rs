@@ -255,6 +255,10 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     fn open_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
         let _ = (server, id, tx);
     }
+    /// Pin rows (Pin or Unpin) the host adds to session `id`'s header menu; none by default.
+    fn pin_menu_extra(&self, _server: &ServerKey, _id: &str) -> Vec<crate::Line> {
+        Vec::new()
+    }
     /// Runs a pin row (`pin:…`) the host's menus added; `false` for another id.
     fn run_pin_menu_extra(&mut self, _server: &ServerKey, _id: &str, _menu_id: &str, _tx: &mut Tx) -> bool {
         false
@@ -265,6 +269,14 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     }
     /// Runs a row [`SessionMenuHost::tab_menu_extra`] added; `false` for another id.
     fn run_tab_menu_extra(&mut self, _uid: &str, _menu_id: &str, _tx: &mut Tx) -> bool {
+        false
+    }
+    /// Plugin `session.row` items for `session_id`: `(key, title, enabled, icon)`.
+    fn session_row_menu_items(&self, _session_id: &str) -> Vec<(String, String, bool, Option<rune::IconSource>)> {
+        Vec::new()
+    }
+    /// Runs a plugin `session.row` item when `item_key` matches; returns true if handled.
+    fn run_session_row_menu_item(&mut self, _item_key: &str, _session_id: &str, _tx: &mut Tx) -> bool {
         false
     }
     /// Closes window tab `uid`.

@@ -383,10 +383,12 @@ pub struct SessionRow {
     pub depth: usize,
     pub subagents: Option<SubagentView>,
     pub pinned: bool,
-    pub selected: bool,
     pub archived: bool,
     pub hidden_until_reply: bool,
     pub more: Vec<SubagentMore>,
+    /// How many times the row jumped within its section while shown (`view_model::carry_epochs`):
+    /// each jump mounts it under a new key, so it fades out of its old slot and into its new one.
+    pub epoch: u32,
 }
 
 impl SessionRow {
@@ -396,7 +398,10 @@ impl SessionRow {
 
     /// Scoped virtual row key preserving TopAnchor scroll position across section moves (`opencode-rune#3825`).
     pub fn vkey(&self, sec_id: &str) -> String {
-        format!("nav-vrow-{sec_id}\0{}", self.uid())
+        if self.epoch == 0 {
+            return format!("nav-vrow-{sec_id}\0{}", self.uid());
+        }
+        format!("nav-vrow-{sec_id}\0{}\0{}", self.uid(), self.epoch)
     }
 
     /// Whether this row supports archive/restore actions: root sessions always do; subagents only
@@ -417,7 +422,6 @@ pub struct DraftRow {
     pub uid: String,
     pub vkey: String,
     pub draft: NavDraft,
-    pub selected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -431,6 +435,15 @@ impl Row {
         match self { Self::Draft(d) => &d.uid, Self::Session(s) => s.uid() }
     }
 
+    /// Key matched against `ViewInput::selected` at render time so selection switches reuse
+    /// cached `Section` row vectors without cloning them via `Rc::make_mut`.
+    pub fn selection_key(&self) -> &str {
+        match self {
+            Self::Draft(d) => d.draft.key.as_ref(),
+            Self::Session(s) => s.session.key.as_ref(),
+        }
+    }
+
     pub fn vkey(&self, sec_id: &str) -> String {
         match self { Self::Draft(d) => d.vkey.clone(), Self::Session(s) => s.vkey(sec_id) }
     }
@@ -439,6 +452,7 @@ impl Row {
     pub fn emit_vkey(&self, sec_id: &str, emit: &mut dyn FnMut(&str)) {
         match self {
             Self::Draft(d) => emit(&d.vkey),
+            Self::Session(s) if s.epoch != 0 => emit(&s.vkey(sec_id)),
             Self::Session(s) => {
                 let parts = ["nav-vrow-", sec_id, "\0", s.uid()];
                 let (mut buf, mut len) = ([0u8; 256], 0usize);
@@ -511,9 +525,6 @@ pub struct ListView {
     pub lines_shelf: (Rc<[NavLine]>, u64),
     /// Index of the `SectionKind::Working` section in `sections`, if present.
     pub shelf_idx: Option<usize>,
-    /// Index of the `SectionKind::Pinned` section, rendered above the Sessions bar instead of
-    /// in the virtualized lines.
-    pub pinned_idx: Option<usize>,
 }
 
 impl ListView {

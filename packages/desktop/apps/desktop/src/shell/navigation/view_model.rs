@@ -124,7 +124,9 @@ impl FlattenCtx<'_> {
     }
 }
 
-pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+/// Projects `input` into the list, carrying each row's `epoch` over from `prev`, the list shown
+/// before it. `dropped`: a pinned row was just let go after a drag, and lands where it was dropped.
+pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&ListView>, dropped: bool) -> ListView {
     let n = input.sessions.len();
     let requests = family_requests(&input.sessions, settings.subagents);
     let needs_you = |idx: usize| requests.contains_key(&idx);
@@ -278,7 +280,6 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
     let draft_rows: Vec<DraftRow> = drafts_sorted
         .into_iter()
         .map(|d| DraftRow {
-            selected: selected_key == Some(d.key.as_ref()),
             uid: d.uid.to_string(),
             vkey: format!("nav-vdraft-{}", d.id),
             draft: d.clone(),
@@ -337,9 +338,13 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
                     Status::Idle => idle.push(idx),
                 }
             }
-            // Blocked on you first, oldest request first; then failed and unread, newest first.
+            // Questions, then approvals, then failed and unread, each newest first.
+            let tier = |k: Status| if k == Status::Question { 0 } else { 1 };
             needs.sort_unstable_by(|&a, &b| match (requests.get(&a), requests.get(&b)) {
-                (Some(ra), Some(rb)) => ra.since.cmp(&rb.since).then_with(|| input.sessions[a].key.cmp(&input.sessions[b].key)),
+                (Some(ra), Some(rb)) => tier(ra.kind)
+                    .cmp(&tier(rb.kind))
+                    .then(rb.since.cmp(&ra.since))
+                    .then_with(|| input.sessions[a].key.cmp(&input.sessions[b].key)),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => cmp_recent(&a, &b),
@@ -446,14 +451,14 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
             depth: entry.depth,
             subagents: entry.subagents,
             pinned: pin_set.contains(&*s.key),
-            selected: selected_key == Some(s.key.as_ref()),
             archived: zones[idx] == Some(Zone::Archived),
             hidden_until_reply: !eff_archived(idx, s) && super::hide::is_hidden_until_reply(s, s.hidden_at),
             more: entry.more,
+            epoch: 0,
         })
     };
 
-    let sections: Vec<Rc<Section>> = specs
+    let mut sections: Vec<Rc<Section>> = specs
         .into_iter()
         .filter_map(|item| {
             let empty = item.entries.is_empty();
@@ -468,6 +473,9 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
             Some(Rc::new(sec))
         })
         .collect();
+    if let Some(prev) = prev {
+        carry_epochs(prev, &mut sections, dropped);
+    }
     let total_rows: usize = sections.iter().map(|sec| sec.rows.len()).sum();
     let mut order = Vec::with_capacity(total_rows);
     for sec in &sections {
@@ -485,14 +493,43 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
         let shelf = if shelf_idx.is_some() { build_lines(&sections, true) } else { (Rc::clone(&inline.0), inline.1) };
         (inline, shelf)
     };
-    let pinned_idx = sections.iter().position(|sec| sec.kind == SectionKind::Pinned && !sec.rows.is_empty());
-    ListView { sections, order: Rc::from(order), empty, lines_inline, lines_shelf, shelf_idx, pinned_idx }
+    ListView { sections, order: Rc::from(order), empty, lines_inline, lines_shelf, shelf_idx }
+}
+
+/// Carries each session row's `epoch` over from `prev` and bumps it on the rows that jumped
+/// within their section (`row_motion::jumped`), as a row does when a reply sends it to the top.
+/// A row changing section already mounts under a new key; a row that jumps gets one too, so
+/// every move fades out of its old slot and into its new one while the rows it passed glide on
+/// their slots. A pinned row let go after a drag (`dropped`) lands where it was dropped.
+fn carry_epochs(prev: &ListView, sections: &mut [Rc<Section>], dropped: bool) {
+    for sec in sections.iter_mut() {
+        let Some(was) = prev.sections.iter().find(|p| p.id == sec.id) else { continue };
+        let epochs: FxHashMap<&str, u32> =
+            was.rows.iter().filter_map(|r| match r { Row::Session(sr) if sr.epoch != 0 => Some((sr.uid(), sr.epoch)), _ => None }).collect();
+        let jumped: FxHashSet<String> = if dropped && sec.kind == SectionKind::Pinned {
+            FxHashSet::default()
+        } else {
+            let before: Vec<&str> = was.rows.iter().map(Row::uid).collect();
+            let after: Vec<&str> = sec.rows.iter().map(Row::uid).collect();
+            crate::view::sidebar::row_motion::jumped(&before, &after).into_iter().map(str::to_owned).collect()
+        };
+        if epochs.is_empty() && jumped.is_empty() {
+            continue;
+        }
+        let Some(sec) = Rc::get_mut(sec) else { continue };
+        for row in &mut sec.rows {
+            if let Row::Session(sr) = row {
+                let epoch = epochs.get(sr.uid()).copied().unwrap_or(0);
+                sr.epoch = if jumped.contains(sr.uid()) { epoch.wrapping_add(1).max(1) } else { epoch };
+            }
+        }
+    }
 }
 
 fn build_lines(sections: &[Rc<Section>], skip_working: bool) -> (Rc<[NavLine]>, u64) {
     let mut lines = Vec::new();
     for (sec_idx, sec) in sections.iter().enumerate() {
-        if (skip_working && sec.kind == SectionKind::Working) || sec.kind == SectionKind::Pinned {
+        if skip_working && sec.kind == SectionKind::Working {
             continue;
         }
         if sec.heading.is_some() {
@@ -542,66 +579,38 @@ pub(super) fn try_patch_selection(
     next_selected: Option<&str>,
 ) -> Option<ListView> {
     let prev_selected = prev_input.selected.as_deref();
-    if prev_selected == next_selected {
-        return Some(ListView {
-            sections: prev_list.sections.clone(),
-            order: Rc::clone(&prev_list.order),
-            empty: prev_list.empty,
-            lines_inline: (Rc::clone(&prev_list.lines_inline.0), prev_list.lines_inline.1),
-            lines_shelf: (Rc::clone(&prev_list.lines_shelf.0), prev_list.lines_shelf.1),
-            shelf_idx: prev_list.shelf_idx,
-            pinned_idx: prev_list.pinned_idx,
-        });
-    }
-    let locate_safe = |key: &str| -> Option<(usize, usize)> {
-        for (si, sec) in prev_list.sections.iter().enumerate() {
-            for (ri, r) in sec.rows.iter().enumerate() {
-                match r {
-                    Row::Draft(d) if &*d.draft.key == key => {
-                        return (!sec.collapsed).then_some((si, ri));
-                    }
-                    Row::Session(sr) if &*sr.session.key == key => {
-                        if sec.collapsed
-                            || sr.archived
-                            || sr.session.archived
-                            || sr.session.hidden
-                            || sr.hidden_until_reply
-                            || sr.session.parent_id.is_some()
-                            || sr.subagents.is_some()
-                        {
-                            return None;
+    if prev_selected != next_selected {
+        let is_safe = |key: &str| -> bool {
+            for sec in &prev_list.sections {
+                for r in &sec.rows {
+                    match r {
+                        Row::Draft(d) if &*d.draft.key == key => return !sec.collapsed,
+                        Row::Session(sr) if &*sr.session.key == key => {
+                            return !(sec.collapsed
+                                || sr.archived
+                                || sr.session.archived
+                                || sr.session.hidden
+                                || sr.hidden_until_reply
+                                || sr.session.parent_id.is_some()
+                                || sr.subagents.is_some());
                         }
-                        return Some((si, ri));
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        None
-    };
-    let old_loc = match prev_selected { Some(k) => Some(locate_safe(k)?), None => None };
-    let new_loc = match next_selected { Some(k) => Some(locate_safe(k)?), None => None };
-    let mut sections = prev_list.sections.clone();
-    if let Some((si, ri)) = old_loc {
-        match &mut Rc::make_mut(&mut sections[si]).rows[ri] {
-            Row::Draft(d) => d.selected = false,
-            Row::Session(sr) => sr.selected = false,
-        }
-    }
-    if let Some((si, ri)) = new_loc {
-        match &mut Rc::make_mut(&mut sections[si]).rows[ri] {
-            Row::Draft(d) => d.selected = true,
-            Row::Session(sr) => sr.selected = true,
+            false
+        };
+        if prev_selected.is_some_and(|k| !is_safe(k)) || next_selected.is_some_and(|k| !is_safe(k)) {
+            return None;
         }
     }
     Some(ListView {
-        sections,
+        sections: prev_list.sections.clone(),
         order: Rc::clone(&prev_list.order),
         empty: prev_list.empty,
         lines_inline: (Rc::clone(&prev_list.lines_inline.0), prev_list.lines_inline.1),
         lines_shelf: (Rc::clone(&prev_list.lines_shelf.0), prev_list.lines_shelf.1),
         shelf_idx: prev_list.shelf_idx,
-        pinned_idx: prev_list.pinned_idx,
     })
 }
 

@@ -121,13 +121,22 @@ pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[St
         .role("group")
         .label_static(t!("sidebar.recent.pinned"))
         .w_full()
-        .gap(3.0);
+        .gap(3.0)
+        .transition(super::row_motion::fade(*s.appearance_state.reduced_motion).hold_layout());
     if !divider {
         area = area.pb(16.0);
     }
     for item in &items {
         area = match item {
-            PinItem::Session(r) => area.child(vertical_session(s, p, r, nav_order, ctx)),
+            // A pin arriving or leaving fades in or out where it is while the rows around glide,
+            // as a side tab does (`row_motion`).
+            PinItem::Session(r) => area.child(
+                el().key(format!("pin-slot-{}", r.key()))
+                    .w_full()
+                    .motion(super::row_motion::GLIDE)
+                    .transition(super::row_motion::fade(*s.appearance_state.reduced_motion).hold_layout())
+                    .child(vertical_session(s, p, r, nav_order, ctx)),
+            ),
             PinItem::Group(g) => area.child(vertical_group(s, p, g, nav_order, ctx)),
         };
     }
@@ -209,6 +218,8 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], ctx: Ver
     let has_draft = super::pins::session_has_draft(s, &r.server, &r.session_id, d.active);
     let editing_field = crate::session_menu_view::field(s, p, &target, UI_MED);
     let row_key = format!("pin-{rkey}");
+    let panel_controls =
+        d.active && !s.narrow() && s.nav_surface() == crate::tabs::actions::NavSurface::Tabs;
     let build_row = |editing: Option<El>| {
         let show_draft = has_draft && editing.is_none();
         let avatar = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, ctx.show_hints);
@@ -232,6 +243,7 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], ctx: Ver
             .role("tab")
             .label(d.title.clone())
             .focus_selected(d.active)
+            .controls(if panel_controls { "panel-body" } else { "" })
             .w_full()
             .h(28.0)
             .pl(8.0)
@@ -280,7 +292,19 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], ctx: Ver
     let mut h = DefaultHasher::new();
     (
         (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
-        (r.server.as_str(), r.session_id.as_str(), d.active, multi_selected, marked, d.status, d.muted, has_draft, d.shortcut, ctx.show_hints),
+        (
+            r.server.as_str(),
+            r.session_id.as_str(),
+            d.active,
+            panel_controls,
+            multi_selected,
+            marked,
+            d.status,
+            d.muted,
+            has_draft,
+            d.shortcut,
+            ctx.show_hints,
+        ),
         (d.title.as_str(), project_key),
     )
         .hash(&mut h);
@@ -326,6 +350,11 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
         .label(d.title.clone())
         .help(d.title)
         .focus_selected(d.active)
+        .controls(if d.active && !s.narrow() {
+            "panel-body"
+        } else {
+            ""
+        })
         .size(28.0, 28.0)
         .center()
         .radius(6.0)
@@ -559,6 +588,7 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     popup::open(s, menu, press, tx, move |s: &mut App, picked, tx| {
         s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = None;
         tx.instant();
+        let before = (*s.route).clone();
         match picked {
             Some("rename") => crate::session_menu::rename_dialog::open(s, &target),
             Some("mute") => preferences::update(s, preferences::Kind::Muted, &server, &id, !muted),
@@ -570,6 +600,7 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
             }
             None => {}
         }
+        crate::shell::navigation::archive::animate_unless_switched(s, &before, tx);
     });
 }
 
@@ -608,8 +639,9 @@ fn open_group_menu(s: &mut App, group_id: &str, at: rune::PopupAnchor, align: ru
         match picked {
             Some("ungroup") => pins::update(s, |d| d.ungroup(&id)),
             Some("unpin-group") => pins::update(s, |d| d.unpin_group(&id)),
-            _ => {}
+            _ => return,
         }
+        tx.animated();
     });
 }
 

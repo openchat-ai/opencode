@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use opencode_kernel::{EscapeLayer, Feature, KernelBuilder, OverlayKind, OverlayRegistration, Slot};
 use rune::{KeyEvent, Live as RuneLive, ScrollPos, Tx};
+use rustc_hash::FxHashSet;
 
 pub use model::{Doc, Drop, Entry, Laid, Section};
 pub use ops::{
@@ -32,6 +33,7 @@ pub(crate) use ops::{shown_items, viewport_bounds_from_items_y};
 
 use crate::App;
 use crate::tabs::Tab;
+use crate::tabs::pins::{self, PinItem, PinsDoc};
 
 /// A window's sections, its selection, the name being edited and the drag.
 #[derive(Default)]
@@ -43,6 +45,9 @@ pub struct SectionsState {
     pub(crate) history: crate::tabs::undo_history::UndoHistory<Doc>,
     /// Group by Project's folded groups (`model::GROUP` ids), saved beside the sections.
     pub folded: Vec<String>,
+    /// Group by Project's groups in the order they were dragged to (`model::GROUP` ids), saved
+    /// beside the folds; a group not in it goes after, by name.
+    pub group_order: Vec<String>,
     /// The tabs open when last looked (`Tab::uid`): one gone leaves its section.
     seen: Vec<String>,
     /// `Tracked::version(&s.tabs)` when `seen` was last synced (skips `Vec<String>` alloc on idle frames).
@@ -67,6 +72,10 @@ pub struct Live {
     /// Whether `sections::list` is currently viewport-banded (so focus changes only bump
     /// `BAND_FOCUS` and trigger neighbor-window rebuilds when banding is active).
     pub banded: Cell<bool>,
+    /// Each drawn tab's place when the list last drew, by uid: its section's id, or empty when
+    /// it's in no section. A tab whose place changed outside a drag fades out and in rather than
+    /// flying (`sections::list`).
+    pub places: RefCell<HashMap<String, Box<str>>>,
     /// Whether the dragged tab is out past the horizontal tear-out threshold.
     tearing: Cell<bool>,
     rename_arm_deadline: Cell<Option<rune::time::Instant>>,
@@ -82,6 +91,7 @@ impl Default for Live {
             scroll_pos: Rc::new(Cell::new(ScrollPos::default())),
             focused_key: RefCell::new(None),
             banded: Cell::new(false),
+            places: RefCell::new(HashMap::new()),
             tearing: Cell::new(false),
             rename_arm_deadline: Cell::new(None),
         }
@@ -268,15 +278,57 @@ pub fn in_recent(s: &App) -> bool {
     s.nav_surface() == crate::tabs::actions::NavSurface::Sessions
 }
 
+/// Borrowed pin lookup over `pins::PINS`: reads the reactive slot at most once on the first
+/// non-draft tab, skips allocation when empty or tiny, and indexes into a set for larger lists.
+enum Pinned<'a> {
+    Unloaded,
+    Empty,
+    Scan(&'a PinsDoc),
+    Set(FxHashSet<(&'a str, &'a str)>),
+}
+
+impl<'a> Pinned<'a> {
+    fn holds(&mut self, s: &'a App, tab: &Tab) -> bool {
+        if tab.is_draft() {
+            return false;
+        }
+        if matches!(self, Self::Unloaded) {
+            let doc = &pins::state(s).doc;
+            let count: usize = doc.items.iter().map(|item| match item {
+                PinItem::Session(_) => 1,
+                PinItem::Group(g) => g.sessions.len(),
+            }).sum();
+            *self = if count == 0 {
+                Self::Empty
+            } else if count <= 8 || rune::Tracked::untracked(&s.tabs).len() <= 4 {
+                Self::Scan(doc)
+            } else {
+                let mut set = FxHashSet::with_capacity_and_hasher(count, Default::default());
+                for r in doc.refs() {
+                    set.insert((r.server.as_str(), r.session_id.as_str()));
+                }
+                Self::Set(set)
+            };
+        }
+        match &*self {
+            Self::Unloaded | Self::Empty => false,
+            Self::Scan(doc) => doc.is_pinned_on(&tab.server, &tab.id),
+            Self::Set(set) => set.contains(&(tab.server.as_str(), tab.id.as_str())),
+        }
+    }
+}
+
 /// Every open unpinned tab's uid in tab order, including `STRIP_MOTION.coming` and hidden-server
 /// tabs so canonicalizing `Doc` and `s.tabs` never drops or displaces them.
 pub(crate) fn unpinned_uids(s: &App) -> Vec<String> {
-    s.tabs.iter().filter(|t| !crate::tabs::pins::holds(s, t)).map(Tab::uid).collect()
+    let mut pinned = Pinned::Unloaded;
+    s.tabs.iter().filter(|t| !pinned.holds(s, t)).map(Tab::uid).collect()
 }
 
 /// The tabs the list shows (a pinned one is in the pinned area): index and uid.
 pub fn shown(s: &App) -> Vec<(usize, String)> {
-    s.tabs.iter().enumerate().filter(|(_, t)| s.tab_in_strip(t) && !crate::tabs::pins::holds(s, t)).map(|(i, t)| (i, t.uid())).collect()
+    let mut pinned = Pinned::Unloaded;
+    s.tabs.iter().enumerate().filter(|(_, t)| s.tab_in_strip(t) && !pinned.holds(s, t)).map(|(i, t)| (i, t.uid())).collect()
 }
 
 pub fn laid(s: &App) -> Laid {
@@ -312,9 +364,14 @@ pub(crate) fn grouping(s: &App) -> model::Grouping {
         }
         g.of.insert(t.uid(), id);
     }
-    // No project goes last.
+    // Where they were dragged to, then by name; no project goes last.
+    let rank = |id: &str| state(s).group_order.iter().position(|o| o == id).unwrap_or(usize::MAX);
     g.groups.sort_by(|a, b| {
-        (a.0 == model::GROUP).cmp(&(b.0 == model::GROUP)).then_with(|| rune::text::compare_names(&a.1, &b.1)).then_with(|| a.0.cmp(&b.0))
+        rank(&a.0)
+            .cmp(&rank(&b.0))
+            .then_with(|| (a.0 == model::GROUP).cmp(&(b.0 == model::GROUP)))
+            .then_with(|| rune::text::compare_names(&a.1, &b.1))
+            .then_with(|| a.0.cmp(&b.0))
     });
     g
 }
@@ -338,11 +395,12 @@ pub fn next_visible_after_closing(s: &App, uid: &str) -> Option<String> {
 
 /// Every open unpinned tab in section-canonical order, folded, `coming`, and hidden-server ones included.
 pub(crate) fn listed_uids(s: &App) -> Vec<String> {
+    let mut pinned = Pinned::Unloaded;
     let unpinned: Vec<(usize, String)> = s
         .tabs
         .iter()
         .enumerate()
-        .filter(|(_, t)| !crate::tabs::pins::holds(s, t))
+        .filter(|(_, t)| !pinned.holds(s, t))
         .map(|(i, t)| (i, t.uid()))
         .collect();
     lay_in(s, &unpinned).all().filter_map(|i| s.tabs.get(i).map(Tab::uid)).collect()
@@ -350,9 +408,9 @@ pub(crate) fn listed_uids(s: &App) -> Vec<String> {
 
 /// Reads the shared sections and the window's own row (from the boot packet at launch). With no
 /// shared sections yet, the first window to open adopts the ones it kept for itself before
-/// sections were shared. The old sidebar's groups become sections once (`old_groups`). Pre-`v: 2`
-/// rows are upgraded in place without hoisting sections above loose tabs. Another window's drafts
-/// stay in their sections: this one only lists its own.
+/// sections were shared. The old sidebar's groups and legacy `tabs.groups` become sections once
+/// (`old_groups`). Pre-`v: 2` rows are upgraded in place without hoisting sections above loose
+/// tabs. Another window's drafts stay in their sections: this one only lists its own.
 pub fn restore(s: &mut App) {
     let ns = opencode_storage::window_namespace(&s.window.id);
     let own = crate::storage::json(&ns, ROW);
@@ -361,21 +419,37 @@ pub fn restore(s: &mut App) {
     let saved = if adopted { own.as_ref() } else { shared.as_ref() };
     let mut doc = saved.map(Doc::from_json).unwrap_or_default();
     let old_groups = old_groups::convert(&mut doc);
+    let old_tab_groups = (!s.window.id.is_empty())
+        .then(|| old_groups::convert_tab_groups(&mut doc, &ns, &s.tabs))
+        .flatten();
+    let tab_groups_added = old_tab_groups.as_ref().is_some_and(|(_, added)| *added);
     let legacy = saved.is_some_and(|v| v["v"].as_u64() != Some(2));
-    if (adopted || legacy || old_groups.is_some()) && crate::attended() {
-        crate::storage::set_json(GLOBAL, ROW, &doc.to_json());
+    if crate::attended() {
+        if adopted || legacy || old_groups.is_some() || tab_groups_added {
+            crate::storage::set_json(GLOBAL, ROW, &doc.to_json());
+        }
         if let Some(old) = old_groups {
             old_groups::mark(old);
         }
+        if let Some((old, _)) = old_tab_groups {
+            old_groups::mark_tab_groups(&ns, old);
+        }
     }
     let uids: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
-    let folded = own.as_ref().and_then(|v| v["folded"].as_array()).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    let strings = |key: &str| -> Vec<String> {
+        own.as_ref().and_then(|v| v[key].as_array()).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
+    let (folded, group_order) = (strings("folded"), strings("groups"));
     let tabs_ver = rune::Tracked::version(&s.tabs);
     let st = state_mut(s);
     st.doc = doc;
     st.folded = folded;
+    st.group_order = group_order;
     st.seen = uids;
     st.seen_tabs_ver.set(Some(tabs_ver));
+    if tab_groups_added && crate::attended() {
+        crate::windows::sync_sections(&s.window.id, &state(s).doc);
+    }
 }
 
 /// The window's tabs in `order` (uids); saved when `save` and anything moved.
@@ -394,7 +468,7 @@ pub(crate) fn arrange_tabs(s: &mut App, order: &[String], save: bool) {
 fn save(s: &App) {
     if s.persists() {
         crate::storage::set_json(GLOBAL, ROW, &state(s).doc.to_json());
-        crate::windows::store::save(&s.window, ROW, &serde_json::json!({ "v": 2, "folded": state(s).folded }));
+        crate::windows::store::save(&s.window, ROW, &serde_json::json!({ "v": 2, "folded": state(s).folded, "groups": state(s).group_order }));
     }
     crate::windows::sync_sections(&s.window.id, &state(s).doc);
 }
