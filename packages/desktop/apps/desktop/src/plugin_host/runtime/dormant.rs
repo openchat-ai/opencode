@@ -1,16 +1,15 @@
-//! Built-ins that start at their first use.
+//! Desktop host facade for `opencode-feature-plugin-dormancy` (`features/plugin-dormancy`).
 //!
 //! All dormancy policy, periodic active-window sweeps, page-scoped Settings wakes, and quiescent
-//! poll gating live behind [`host::PluginDormancyHost`] so the submodules can move into a
-//! standalone crate; this facade and [`adapter`] keep [`Dormant`] field layout, [`ActiveSleep`],
-//! [`PLUGIN_POLL_STATE`], storage/`event_wakes` forwarding, and every external
-//! `plugin_host::runtime::dormant::*` signature unchanged.
+//! poll gating live in `opencode-feature-plugin-dormancy` behind
+//! [`opencode_feature_plugin_dormancy::dormant::host::PluginDormancyHost`]; this facade and
+//! [`adapter`] keep [`Dormant`] field layout, [`ActiveSleep`], [`PLUGIN_POLL_STATE`],
+//! storage/`event_wakes` forwarding, and every external `plugin_host::runtime::dormant::*`
+//! signature unchanged.
 
 #![forbid(unsafe_code)]
 
 mod adapter;
-pub(super) mod core;
-pub(crate) mod host;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -18,6 +17,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use opencode_feature_plugin_dormancy::dormant::core;
+#[cfg(feature = "perf-monitor")]
+use opencode_feature_plugin_dormancy::dormant::host;
 use opencode_plugin_runtime::audio::CaptureLevel;
 #[cfg(feature = "perf-monitor")]
 use opencode_plugin_runtime::dormant::json_value_bytes;
@@ -29,7 +31,9 @@ use opencode_runtime::machines::plugin_warmth;
 use rune::Tx;
 use serde_json::Value;
 
-pub(super) use core::{code_block_languages, launcher_needs};
+pub(super) use opencode_feature_plugin_dormancy::dormant::core::code_block_languages;
+pub(in crate::plugin_host) use opencode_feature_plugin_dormancy::dormant::core::launcher_needs_with;
+
 use super::dormant_sweep;
 use super::event_wakes;
 pub(crate) use super::event_wakes::{
@@ -184,6 +188,7 @@ pub fn forget(app: &mut App, id: &str) { core::forget(app, id); }
 pub fn wake_owners(app: &mut App, owns: impl Fn(&Contribs) -> bool) -> bool { core::wake_owners_with_id(app, &|_, _, c| owns(c)) }
 pub fn wake_signal(app: &mut App, signal: &str) -> bool { core::wake_signal(app, signal) }
 pub fn wake_kind(app: &mut App, kind: &str, fns: &[&str]) -> bool { core::wake_kind(app, kind, fns) }
+pub fn want_kind(app: &mut App, kind: &str, fns: &[&str]) -> bool { core::want_kind(app, kind, fns) }
 pub fn recorded_fn(app: &App, id: &str, kind: &str, key: &str, name: &str) -> bool { core::recorded_fn(app, id, kind, key, name) }
 pub fn wake_launchers(app: &mut App) -> bool { core::wake_launchers(app) }
 pub fn want(app: &App, id: &str) { core::want(app, id); }

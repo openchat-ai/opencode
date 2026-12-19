@@ -1,6 +1,6 @@
 //! A side tab in the sections list: pixel-identical to vertical `TabStrip` (`tab_strip/tab.rs`):
-//! 28 pt tall, `px(8) gap(8)`, a 16 pt avatar, `text-[13px] font-medium` in `p.faint` (`p.muted`
-//! when picked, `p.text` when open) running the full pill width at rest, and an out-of-flow 20 pt status/close
+//! 28 pt tall, `px(8) gap(8)`, a 16 pt avatar, `section_head::row_font` (`13 pt / 440`, `400` when
+//! open or picked in dark mode) in `p.muted` (`p.text` when open, picked, or hovered) running the full pill width at rest, and an out-of-flow 20 pt status/close
 //! slot pinned 4 pt from the pill's end so inactive titles lose zero width.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -263,7 +263,11 @@ fn tab_meta<'a>(
     let shortcut = nav_order.iter().take(9).position(|u| u == uid).map(|i| i + 1);
     let design = if draft { Design::Plain } else { Design::of(shown, grouped, false) };
     let wants_act = !draft && !preview_only && !actions.is_empty();
-    let (activity, archived) = if design.shows_time() || wants_act { session_facts(s, t) } else { (0, false) };
+    let activity = if design.shows_time() || wants_act {
+        session_facts(s, &t.server, &t.id).map_or(0, |(activity, _)| activity)
+    } else {
+        0
+    };
     let line2 = Line2 {
         design,
         project: if design.shows_project() { project_label(face.project, face.dir) } else { "" },
@@ -278,29 +282,64 @@ fn tab_meta<'a>(
             activity,
             pinned: false,
             unread: raw_mark == Some(TabItemStatus::Unread),
-            hideable: !archived,
+            // Manual lists open tabs: hiding one would leave its tab open, so it has no Hide.
+            hideable: false,
+            unhide: false,
         };
         (row, actions)
     });
     TabMeta { uid, draft, face, target, marked, active, picked, raw_mark, muted, has_draft, heard, shortcut, line2, act }
 }
 
-/// A session tab's last activity (as Recent dates its row) and whether it's archived, read on its
-/// own server without subscribing.
-fn session_facts(s: &App, t: &crate::tabs::Tab) -> (i64, bool) {
-    if t.server == *s.checkout.active_untracked() {
-        let page = rune::Tracked::untracked(&s.recent_page);
-        return s.session_untracked(&t.id).map_or((0, false), |i| (page.time(i), i.is_archived()));
+fn lookup_facts<'a>(
+    id: &str,
+    sessions: impl Fn(&str) -> Option<&'a opencode_kit::model::SessionInfo>,
+    archived_extra: &[opencode_kit::model::SessionInfo],
+    page: &crate::recent_page::Page,
+) -> Option<(i64, bool)> {
+    let Some(info) = sessions(id) else {
+        return archived_extra.iter().find(|a| a.id.as_str() == id).map(|a| (page.time(a), true));
+    };
+    let mut archived = info.is_archived();
+    let mut cur = info.parent.as_deref();
+    for _ in 0..32 {
+        if archived {
+            break;
+        }
+        let Some(pid) = cur else { break };
+        if let Some(parent) = sessions(pid) {
+            archived = parent.is_archived();
+            cur = parent.parent.as_deref();
+        } else {
+            // Ancestor is archive-only or missing past the loaded window: never hideable.
+            archived = true;
+            break;
+        }
     }
-    s.checkout
-        .with_parked_nav(&t.server, |link, _, _, _, _| {
+    Some((page.time(info), archived))
+}
+
+/// A session tab's last activity (as Recent dates its row) and whether it (or an ancestor) is
+/// archived or missing its ancestor, read on its own server without subscribing across live
+/// `sessions` and `sidebar_inbox.archives` (matching `navigation::source`). Returns `None` when
+/// the session record is absent (e.g. unloaded or evicted past the archived window).
+pub(crate) fn session_facts(s: &App, server: &opencode_kit::servers::ServerKey, id: &str) -> Option<(i64, bool)> {
+    let archived_extra: &[opencode_kit::model::SessionInfo] =
+        s.sidebar_inbox.state_untracked().archives.get(server).map_or(&[], |a| a.list.as_slice());
+    if *server == *s.checkout.active_untracked() {
+        let page = rune::Tracked::untracked(&s.recent_page);
+        return lookup_facts(id, |sid: &str| s.session_untracked(sid), archived_extra, page);
+    }
+    let found = s
+        .checkout
+        .with_parked_nav(server, |link, _, _, _, _| {
             link.with_nav_data(|_, sessions, page, _, _, _, _, _| {
-                sessions.iter().find(|i| i.id.as_str() == t.id).map(|i| (page.time(i), i.is_archived()))
+                lookup_facts(id, |sid: &str| sessions.iter().find(|i| i.id.as_str() == sid), archived_extra, page)
             })
         })
         .flatten()
-        .flatten()
-        .unwrap_or((0, false))
+        .flatten();
+    found.or_else(|| archived_extra.iter().find(|a| a.id.as_str() == id).map(|a| (a.active_ms(), true)))
 }
 
 /// The muted bell in the slot column, on the first line: `lane` is the slot's height above the
@@ -361,9 +400,19 @@ fn build_pill(
     };
     let end_clear = END_CLEAR + tail_extra;
     let show_draft = m.has_draft && !is_editing && drag_count.is_none();
-    let font = TextStyle { weight: UI_MED.weight, tracking: 0.0, ..UI };
-    let ink = if m.active { p.text } else if m.picked { p.muted } else { p.faint };
-    let make_label = || text(m.face.title.clone()).font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+    // With no status the draft takes the end slot, as Recent's rows do (#72857), handing it to
+    // the ✕ under the pointer; beside a status, or with the ✕ always shown, it sits before the slot.
+    let draft_in_slot = show_draft && !has_status && !hover_none && !preview_only;
+    let has_mark = has_status || draft_in_slot;
+    let show_draft = show_draft && !draft_in_slot;
+    let highlighted = m.active || m.picked;
+    let font = super::super::section_head::row_font(p, highlighted);
+    let ink = super::super::section_head::row_ink(p, highlighted);
+    let make_label = || {
+        let t = text(m.face.title.clone()).font(font).color(ink);
+        let t = if !highlighted { t.group_color(p.text) } else { t };
+        t.grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto)
+    };
     // Actions (Recent's `inline_actions`) show on hover left of the slot's ✕; with none turned on,
     // the row is as it always was.
     let has_avatar = m.draft || (!bare && m.line2.design.tile());
@@ -392,7 +441,7 @@ fn build_pill(
                 (false, true) => 8.0 + 16.0 + end_clear - 8.0,
                 (false, false) => 0.0,
             };
-            let rest_clear = if in_flow == 0.0 && (m.active || has_status || hover_none) {
+            let rest_clear = if in_flow == 0.0 && (m.active || has_mark || hover_none) {
                 end_clear
             } else {
                 0.0
@@ -416,7 +465,7 @@ fn build_pill(
         None if show_draft || m.heard.is_some() => {
             row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y().child(make_label().truncate_fade_width(TITLE_FADE / font.size))
         }
-        None if m.active || has_status || drag_count.is_some() || hover_none => {
+        None if m.active || has_mark || drag_count.is_some() || hover_none => {
             row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y().mr(end_clear)
                 .clip_fade_x_linear(0.0, TITLE_FADE).child(make_label().truncate_fade_width(0.0).mr(-end_clear))
         }
@@ -476,6 +525,7 @@ fn build_pill(
                     ),
                 )),
                 (_, status) => {
+                    let status = status.or_else(|| draft_in_slot.then(|| super::super::pins::draft_mark(p)));
                     let close = if hover_none {
                         close
                     } else {

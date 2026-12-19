@@ -8,7 +8,7 @@ mod selection;
 use opencode_kit::model::{ModelRef, capitalize, effort_label};
 use opencode_ui::palette::Pal;
 use opencode_ui::popover::{self as pop, cycle};
-use rune::{El, KeyEvent, Side, TextEdit, Tx};
+use rune::{El, Ime, KeyEvent, Side, TextEdit, Tx};
 use rune_knobs::Knobs;
 
 use super::hover::ModelHover;
@@ -489,7 +489,7 @@ pub trait PickerHost: Sized + 'static {
         if was_filtered || pk.open() != Some(Kind::Model) || use_presets {
             pk.clear_items_cache();
         }
-        pk.search = TextEdit::new("");
+        *pk.search = TextEdit::new("");
         pk.search.focused = false;
         pk.staged.clear();
         pk.collapsed_providers.clear();
@@ -528,7 +528,7 @@ pub trait PickerHost: Sized + 'static {
             &mut pk.menu,
             menu::Event::Open { kind: Kind::Model, gesture: menu::Gesture::Keyboard(menu::EntryFocus::First), items: &[] },
         );
-        pk.search = TextEdit::new("");
+        *pk.search = TextEdit::new("");
         pk.search.focused = false;
         pk.staged.clear();
         pk.collapsed_providers.clear();
@@ -607,6 +607,12 @@ pub trait PickerHost: Sized + 'static {
             tx.color_motion(rune::Spring::NONE);
         }
         used
+    }
+
+    /// Routes app-level IME events to `#picker-search` while `#effort-flyout` holds focus (or
+    /// while a composition that started there is still open).
+    fn picker_ime(&mut self, ime: &Ime, tx: &mut Tx) -> bool {
+        keys::picker_ime(self, ime, tx)
     }
 
     /// ⌘. and ⇧⌘D: the next (or previous) agent or variant, picked directly without opening the

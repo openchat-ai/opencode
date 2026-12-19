@@ -3,13 +3,20 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use opencode_feature_plugin_dormancy::dormant::core;
+use opencode_feature_plugin_dormancy::dormant::host::{
+    ActiveRoute, AppHalfFlags, BoolAction, ContribsTarget, DeferredPlugin, DormancyAction as A,
+    HostClock, HostQuery as Q, HostText, HostU64, NextDefer, PairQuery, PluginDormancyHost, PluginLife,
+    PluginSlot, QuiescentCleanKey, ReadMode, ReadSideEffect, ServerEvent, ServerSourceEntry,
+    SettingsPage, TimerQuery, TimingQuery, TranscriptProbe, VmScan, WarmthRefs, ZeroVmStamp,
+};
 use opencode_plugin_runtime::contribs::Contribs;
 use opencode_plugin_runtime::dormant::{Asleep, Record, Records, Wait, record_kinds};
 use opencode_plugin_runtime::machines::{Life, LiveVm};
@@ -20,13 +27,6 @@ use super::super::poll_state::{DormantWake, PluginPollSlot, plugin_quiescent_cle
 use super::super::{
     app_half, boot, engine, event_wakes, first_screen, hot, lifecycle, plugin, precompile, sidecar,
     sources,
-};
-use super::core;
-use super::host::{
-    ActiveRoute, AppHalfFlags, BoolAction, ContribsTarget, DeferredPlugin, DormancyAction as A,
-    HostClock, HostQuery as Q, HostText, HostU64, PairQuery, PluginDormancyHost, PluginLife,
-    PluginSlot, QuiescentCleanKey, ReadMode, ReadSideEffect, ServerEvent, ServerSourceEntry,
-    SettingsPage, TimerQuery, TimingQuery, TranscriptProbe, VmScan, WarmthRefs, ZeroVmStamp,
 };
 use crate::App;
 use crate::plugin_host::aux_windows::{AUX_MANAGER, has_open as aux_has_open};
@@ -42,6 +42,11 @@ use crate::plugin_host::{
     server_sources, servers, services, signal_epoch,
 };
 use crate::settings::pages::Page;
+
+#[derive(Default)]
+struct NextDeferSlot(Cell<NextDefer>);
+
+static NEXT_DEFER: opencode_kernel::Slot<NextDeferSlot> = opencode_kernel::Slot::new();
 
 /// The window is closing: its dormant plugins' app halves are no longer listed for it.
 pub(super) fn close(host: &PluginHost) {
@@ -346,6 +351,11 @@ fn eval_query(app: &App, query: Q<'_>) -> bool {
         Q::DebugBarShown => first_screen::debug_bar_shown(),
         Q::MemoryLogActive => services::diag::memory_log_active(),
         Q::Headless => crate::headless(),
+        Q::CanThrottle => crate::tick::can_throttle(app),
+        Q::FrameBusy => crate::tick::can_throttle(app)
+            && (crate::tick::is_persist_frame_busy()
+                || crate::tick::is_resize_dragging(app)
+                || crate::tick::is_scroll_or_drag_active()),
         Q::FlagPluginsEager => crate::flag("--plugins-eager"),
         Q::StorageReady => crate::storage::is_ready(),
         Q::SettingsOpen => App::settings_open(app),
@@ -366,6 +376,7 @@ fn eval_query(app: &App, query: Q<'_>) -> bool {
         Q::AnyPickerOpen => app.composer_ext.pickers.open().is_some(),
         Q::ModelPickerOpen => app.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model),
         Q::ShowsLaunchers(s) => shows_launchers(app, s),
+        Q::LauncherNeeds { id, bundled, record } => command_flags::launcher_needs_wake(id, bundled, record),
         Q::RecordNeedsWake { id, bundled, kind, record, fns } => command_flags::record_needs_wake(id, bundled, kind, record, fns),
         Q::RecordSlotShown { id, record } => first_screen::record_slot_shown(app, id, record),
         Q::RecordSlotShownForSession { id, session, record } => first_screen::record_slot_shown_for_session(app, id, session, record),
@@ -431,6 +442,8 @@ impl PluginDormancyHost for App {
     fn catch_up_mut(&mut self) -> &mut BTreeMap<String, Vec<ServerEvent>> { &mut self.plugins.dormant.catch_up }
     fn watchdog_retries_mut(&mut self) -> &mut BTreeMap<String, u8> { &mut self.plugins.dormant.watchdog_retries }
     fn idle_wake_untracked(&self) -> &DormantWake { &plugins_untracked(self).dormant.idle_wake }
+    fn next_defer_cell(&self) -> Option<&Cell<NextDefer>> { self.kernel.slots.try_untracked(&NEXT_DEFER).map(|s| &s.0) }
+    fn next_defer_cell_or_init(&mut self) -> &Cell<NextDefer> { &self.kernel.slots.get_or_default_untracked(&NEXT_DEFER).0 }
     fn poll_slot_untracked(&self) -> Option<&PluginPollSlot> { self.kernel.slots.try_untracked(&super::PLUGIN_POLL_STATE) }
 
     fn warmth_untracked(&self) -> WarmthRefs<'_> {

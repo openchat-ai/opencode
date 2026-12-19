@@ -213,7 +213,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(
         .timeline_detail()
         .expanded(crate::detail::Category::Thinking);
     let closing = crate::disclosure::is_shutting(s, key);
-    let meta = outline::reasoning_header_meta(parts, secs, streaming, open);
+    let meta = outline::reasoning_header_meta(parts, secs, streaming, open || closing);
     let open = open && meta.has_details;
     let closing = closing && meta.has_details;
     let quiet = s.reduced_motion() || s.software_decorative_reduced();
@@ -324,7 +324,7 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
         // Finished thoughts skip per-paragraph word reveal; only a live streaming part fades
         // in newly arriving tokens, while the whole expanded section fades in at once below.
         let meta = stream_meta.get(i).copied().unwrap_or_default();
-        let reveal = if animate && part.streaming {
+        let reveal = if animate && part.streaming && !closing {
             if meta.paced.is_some() { meta.reveal } else { fade }
         } else {
             0.0
@@ -483,6 +483,8 @@ fn try_render_reasoning_split<S: TimelineHost>(
         h.finish()
     };
 
+    let prefix_sk =
+        crate::timeline::stream_prefix::prefix_stream_key(stream_key, src.len(), settled.len());
     let prefix_el = opencode_ui::virtual_key::with_prefixed_key(part_scope, "-md-prefix", |prefix_key| {
         rune::memo(prefix_key, prefix_ver, || {
             markdown_styled_wrap_split::<S>(
@@ -501,7 +503,7 @@ fn try_render_reasoning_split<S: TimelineHost>(
                 None,
                 CodeWrap::scoped(part_scope),
                 Some(info.settled_hints),
-                None,
+                prefix_sk,
                 SplitMarkdownOpts {
                     table_key: Some(crate::table_fmt::TableCacheKey::new(
                         table_doc_key,
