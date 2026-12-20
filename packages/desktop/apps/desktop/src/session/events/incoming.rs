@@ -240,7 +240,10 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.reconnected_starts(tx);
             if let Some(m) = crate::files::split::ready_module(s) { (m.watch_connected)(s, false); }
             #[cfg(not(target_arch = "wasm32"))]
-            crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
+            {
+                crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
+                if crate::servers::sidecar::managed() && crate::servers::runtime::is_local_sidecar(&active_server) { crate::plugin_host::on_sidecar_plugins_updated(s, &active_server); }
+            }
         }
         Incoming::Status(e) => status_toast::from_server(s, e),
         Incoming::Failed(e) => failed(s, e, tx),
@@ -398,9 +401,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                         .map_or_else(|| s.root_of(&info.id), |p| s.root_of(p))
                         .to_owned();
                     let tab_before = s.tab_status(&root);
-                    let rows = &mut *s.sessions;
-                    opencode_runtime::recent_page::reserve_sessions_for_push(rows, 1);
-                    rows.push(info);
+                    s.push_session(info);
                     (true, false, Some((root, tab_before)))
                 }
             };

@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+pub mod md_scan;
+
 use super::shrink_string_slack;
 use super::tool::{COLD_STR_MIN_BYTES, ColdStr};
 
@@ -35,17 +37,11 @@ const FLAG_MAY_HAVE_VIDEO_LINK: u16 = 1 << 9;
 const FLAG_MAY_HAVE_INLINE_MEDIA: u16 = 1 << 10;
 const FLAG_HAS_PIPE: u16 = 1 << 11;
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
+/// Fast, per-process-seeded 64-bit XXH3 content hash shared by [`ProseText`], [`super::ReasoningText`],
+/// and in-memory UI caches/stamps (never persisted across runs).
 #[inline]
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
+pub fn content_hash_bytes(bytes: &[u8]) -> u64 {
+    super::parse::lenient::hash64_bytes(bytes)
 }
 
 #[inline]
@@ -237,6 +233,9 @@ struct SettledProse {
     body: ColdStr,
     hash: u64,
     flags: u16,
+    md_wrap_lines: u16,
+    md_nowrap_lines: u16,
+    md_est_kind: u8,
     top_kind: ProseTopKind,
 }
 
@@ -286,9 +285,18 @@ impl ProseText {
         }
         let flags = compute_flags(text);
         let top_kind = classify_top(text);
-        let hash = fnv1a64(text.as_bytes());
+        let md_est = md_scan::compute_canonical(text);
+        let hash = content_hash_bytes(text.as_bytes());
         let body = ColdStr::compress_str(text);
-        Self(ProseStorage::Settled(Box::new(SettledProse { body, hash, flags, top_kind })))
+        Self(ProseStorage::Settled(Box::new(SettledProse {
+            body,
+            hash,
+            flags,
+            md_wrap_lines: md_est.wrap_lines,
+            md_nowrap_lines: md_est.nowrap_lines,
+            md_est_kind: md_est.kind,
+            top_kind,
+        })))
     }
 
     /// Transitions a `Live` slot to settled storage in place: empty becomes `Empty`, `< 512 B`
@@ -519,6 +527,23 @@ impl ProseText {
         }
     }
 
+    /// Returns the precomputed canonical-width lower-bound Markdown line count (`Some(None)` on
+    /// bailout, `None` when unsettled or outside the cached width range) in O(1) without
+    /// decompressing the body.
+    #[inline]
+    pub fn canonical_md_lines(&self, col_w_tenths: usize, wrap_code: bool) -> Option<Option<u16>> {
+        match &self.0 {
+            ProseStorage::Settled(sp) => md_scan::lookup_canonical(
+                sp.md_wrap_lines,
+                sp.md_nowrap_lines,
+                sp.md_est_kind,
+                col_w_tenths,
+                wrap_code,
+            ),
+            ProseStorage::Empty | ProseStorage::Live(_) => None,
+        }
+    }
+
     /// Precomputed first-line Markdown kind (`O(1)` when settled, zero decompression).
     #[inline]
     pub fn top_kind(&self) -> ProseTopKind {
@@ -529,12 +554,12 @@ impl ProseText {
         }
     }
 
-    /// Stable FNV-1a 64-bit hash of the uncompressed UTF-8 bytes (`O(1)` when settled).
+    /// Per-process-seeded XXH3-64 hash of the uncompressed UTF-8 bytes (`O(1)` when settled).
     #[inline]
     pub fn content_hash(&self) -> u64 {
         match &self.0 {
-            ProseStorage::Empty => FNV_OFFSET,
-            ProseStorage::Live(s) => fnv1a64(s.as_bytes()),
+            ProseStorage::Empty => content_hash_bytes(&[]),
+            ProseStorage::Live(s) => content_hash_bytes(s.as_bytes()),
             ProseStorage::Settled(sp) => sp.hash,
         }
     }

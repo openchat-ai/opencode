@@ -393,6 +393,7 @@ fn view_app(s: &App, cx: &mut rune::Cx<App>) -> rune::El {
 /// The app's spec: `init` makes its state (`App::new`, or `App::empty`).
 pub(crate) fn spec(init: fn() -> App) -> AppSpec<App> {
     init_features();
+    #[cfg(not(target_arch = "wasm32"))] rune::ImageCache::seed_default_svg_fonts_if_unset(fonts(), appearance::UI_FONTS[0].family);
     rune::text::set_face_weights(appearance::FACE_WEIGHTS);
     // Desktop's base.css sets `text-wrap-style: pretty` on every element.
     rune::text::set_pretty_wrap(true);
@@ -520,8 +521,15 @@ pub fn run_native() {
     servers::sidecar::trampoline::run_if_asked();
     askpass::run_if_asked();
     stdio::sanitize_and_attach_console();
-    // Before anything else starts: a macOS/Linux update helper exits here before AppKit/runtime init.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // Windows: shed inherited PCA compat layers before spawning any child (e.g. relaunched app)
+    // and leave the install folder so an update helper's CWD cannot lock it during swap.
+    #[cfg(windows)]
+    {
+        rune::handoff::shed_pca_compat_layers();
+        rune::handoff::leave_install_folder();
+    }
+    // Before anything else starts: an update helper exits here before runtime/feature init.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     updater::apply::run_if_asked();
     #[cfg(target_os = "linux")]
     rune::handoff::exit_after_appimage_install_if_asked();
@@ -541,12 +549,6 @@ pub fn run_native() {
     // workers, retiring burst workers) and `rune::task::idle()` loops park idle.
     rune::task::on_idle(on_worker_idle);
     opencode_plugin_runtime::tasks::configure_on_idle(on_worker_idle);
-    // Before anything is started: what this process starts doesn't inherit the installer's layer.
-    #[cfg(windows)]
-    rune::handoff::shed_pca_compat_layers();
-    // And none of them holds the install folder as its working folder (an update renames it).
-    #[cfg(windows)]
-    rune::handoff::leave_install_folder();
     // The setup's run of a new install: the GPU's cache is made and nothing else starts.
     #[cfg(windows)]
     launch::warm_gpu_if_asked();
@@ -566,8 +568,6 @@ pub fn run_native() {
     launch::trace::begin();
     telemetry::launched();
     init_features();
-    #[cfg(windows)]
-    updater::apply::run_if_asked();
     #[cfg(windows)]
     install::run_if_asked();
     launch::print_version_if_asked();
@@ -727,6 +727,8 @@ pub fn run_native() {
         })
         .on_window(move |win| preview_win.on_window(win))
         .on_window_released(move |_| preview_rel.on_window_released());
+    #[cfg(target_os = "macos")]
+    let app = app.titlebar(view::saved_mac_titlebar());
     let handle = app.handle();
     let mut motion_log = motion_log::Log::default();
     let display_hz = std::rc::Rc::new(std::cell::Cell::new(None::<f64>));
