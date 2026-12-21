@@ -408,7 +408,7 @@ if (-not $NoBuild) {
     }
 
     # 2. Run `wasm-bindgen` on `main.wasm` only so JS glue and snippets stay once in `app.js`.
-    $bindgen = @('--target', 'web', '--keep-lld-exports', '--out-dir', $next, '--out-name', 'app')
+    $bindgen = @('--target', 'web', '--keep-lld-exports', '--no-typescript', '--out-dir', $next, '--out-name', 'app')
     & wasm-bindgen @bindgen $mainStagePath
     if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)" }
 
@@ -551,7 +551,7 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
     Copy-Item -Force -LiteralPath $chunkLoaderSrc -Destination (Join-Path $next 'chunk-loader.js')
     Remove-Item -Recurse -Force $splitStage -ErrorAction SilentlyContinue
   } else {
-    $bindgen = @('--target', 'web', '--out-dir', $next, '--out-name', 'app')
+    $bindgen = @('--target', 'web', '--no-typescript', '--out-dir', $next, '--out-name', 'app')
     & wasm-bindgen @bindgen $wasm
     if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)" }
     if ($wasmOpt) {
@@ -573,12 +573,12 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
     & $js (Join-Path $PSScriptRoot 'web-warm.mjs') @warm
     if ($LASTEXITCODE) { throw "web-warm failed ($LASTEXITCODE)" }
   }
-  # The fonts the page fetches before Frame 0 (EAGER_FONT_URLS), after Frame 1 (LATE_FONTS),
-  # and when a terminal attaches (TERMINAL_FONTS): OpenMono/Inter faces ship as WOFF2 from
-  # apps/web/fonts/, while optional on-demand CommitMono OTF cuts and licenses come from desktop.
+  # The fonts the page fetches before Frame 0 (EAGER_FONT_URLS), after Frame 1 or on demand
+  # (LATE_FONTS), and when a terminal attaches (TERMINAL_FONTS): all web faces ship as WOFF2
+  # from apps/web/fonts/, while font licenses come from desktop.
   New-Item -ItemType Directory -Force (Join-Path $next 'fonts') | Out-Null
   Copy-Item (Join-Path $root 'apps/web/fonts/*') (Join-Path $next 'fonts') -Include '*.woff2'
-  Copy-Item (Join-Path $root 'apps/desktop/assets/fonts/*') (Join-Path $next 'fonts') -Include 'CommitMono-*.otf', '*-LICENSE.txt', 'OpenMono-OFL.txt'
+  Copy-Item (Join-Path $root 'apps/desktop/assets/fonts/*') (Join-Path $next 'fonts') -Include '*-LICENSE.txt', 'OpenMono-OFL.txt'
   # The spell checker's Hunspell dictionaries (SCOWL's en_US, wooorm/dictionaries `dictionary-en`), fetched when a field first checks.
   New-Item -ItemType Directory -Force (Join-Path $next 'spell') | Out-Null
   Copy-Item (Join-Path $root 'apps/web/spell/*') (Join-Path $next 'spell') -Include '*.aff', '*.dic', '*.LICENSE.txt'
