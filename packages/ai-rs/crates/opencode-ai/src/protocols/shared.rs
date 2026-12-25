@@ -1,5 +1,7 @@
 //! Pure protocol helpers shared across all wire API implementations.
 
+#[cfg(any(test, feature = "openai-responses"))]
+use std::borrow::Cow;
 #[cfg(any(
     test,
     feature = "openai-responses",
@@ -260,6 +262,9 @@ pub(crate) fn project_tool_schemas(
                 None
             }
         });
+    if matches!(sanitizer, None | Some(ToolSchemaSanitizer::None)) {
+        return;
+    }
 
     let project_entries = |entries: Vec<ToolEntry>| -> Vec<ToolEntry> {
         entries
@@ -1328,16 +1333,16 @@ pub fn strip_effort_updates(request: &Request) -> Request {
 pub fn resolve_effort_updates(
     request: &Request,
     current: Option<ReasoningEffort>,
-) -> (Request, Option<ReasoningEffort>) {
+) -> (Cow<'_, Request>, Option<ReasoningEffort>) {
     let updates: Vec<&EffortPart> = request.messages.iter().filter_map(effort_update).collect();
     if updates.is_empty() {
-        return (request.clone(), current);
+        return (Cow::Borrowed(request), current);
     }
     if updates.last().and_then(|u| u.effort.as_ref()) != current.as_ref() {
-        return (strip_effort_updates(request), current);
+        return (Cow::Owned(strip_effort_updates(request)), current);
     }
     let initial_effort = updates.first().and_then(|u| u.previous.clone());
-    (request.clone(), initial_effort)
+    (Cow::Borrowed(request), initial_effort)
 }
 
 #[cfg(any(test, feature = "openai-responses"))]
@@ -1593,5 +1598,91 @@ mod flatten_tools_tests {
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].name, "crm_lookup");
         assert_eq!(flat[0].description, "b");
+    }
+
+    #[test]
+    fn tool_schema_conformance_vectors() {
+        use serde_json::{Map, Value};
+
+        use crate::schema::options::ToolSchemaSanitizer;
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Vector {
+            name: String,
+            sanitizer: String,
+            input: Map<String, Value>,
+            expected: Map<String, Value>,
+            #[serde(default)]
+            rust_pending: bool,
+        }
+
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../ai/test/fixtures/conformance/tool-schema.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let vectors: Vec<Vector> = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", path.display()));
+        assert!(
+            !vectors.is_empty(),
+            "expected tool-schema conformance vectors"
+        );
+
+        for case in vectors {
+            let sanitizer = match case.sanitizer.as_str() {
+                "none" => ToolSchemaSanitizer::None,
+                "gemini" => ToolSchemaSanitizer::Gemini,
+                "moonshot" => ToolSchemaSanitizer::Moonshot,
+                other => panic!("unknown sanitizer {other:?} in {:?}", case.name),
+            };
+
+            #[cfg(feature = "openai-compatible")]
+            let actual = {
+                use crate::provider::ModelDefinition;
+                use crate::providers::openai_compatible::OpenAiCompatible;
+                use crate::schema::options::Compatibility;
+                use crate::schema::request::Request;
+
+                let model = OpenAiCompatible::with_id("conformance", "https://api.example/v1")
+                    .api_key("test")
+                    .model_with(
+                        "conformance-model",
+                        ModelDefinition::default().compatibility(Compatibility {
+                            sanitizer: Some(sanitizer),
+                            ..Compatibility::default()
+                        }),
+                    )
+                    .expect("conformance model");
+                let mut req = Request::prompt(model, "hi");
+                req.tools = vec![
+                    ToolDefinition::new("probe", "Probe", Value::Object(case.input.clone())).into(),
+                ];
+                super::project_tool_schemas(&mut req, None);
+                match req.tools.pop() {
+                    Some(ToolEntry::Tool(def)) => def
+                        .input_schema
+                        .as_object()
+                        .expect("projected object schema")
+                        .clone(),
+                    other => panic!("expected tool entry, got {other:?}"),
+                }
+            };
+            #[cfg(not(feature = "openai-compatible"))]
+            let actual = super::project_schema(&case.input, Some(sanitizer));
+
+            if case.rust_pending {
+                assert_ne!(
+                    actual, case.expected,
+                    "tool-schema case {:?} is marked rustPending but now matches — remove rustPending from tool-schema.json",
+                    case.name
+                );
+            } else {
+                assert_eq!(
+                    actual, case.expected,
+                    "tool-schema case {:?} failed",
+                    case.name
+                );
+            }
+        }
     }
 }
