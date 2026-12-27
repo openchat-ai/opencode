@@ -20,10 +20,12 @@ use crate::client::RunOptions;
 use crate::error::{AiError, AiErrorReason, HttpContext, ProviderProblem, Result};
 use crate::protocols::anthropic_threads::{self, ThreadObserver};
 use crate::protocols::prepare::{
-    adds_tools, effort_update, fit_thinking_budget, reported_billing, resolve_effort_updates,
-    tools_update, wrap_system_update,
+    adds_tools, effort_update, resolve_effort_updates, tools_update, wrap_system_update,
 };
-use crate::protocols::shared::{can_finalize_tools, flatten_tools, json_number_f64, sum_tokens};
+use crate::protocols::shared::{
+    can_finalize_tools, fit_thinking_budget, flatten_tools, is_http_url, json_number_f64,
+    reported_billing, sum_tokens,
+};
 use crate::schema::events::{
     EventStream, FinishEvent, RawEvent, ReasoningDeltaEvent, ReasoningEndEvent,
     ReasoningStartEvent, StreamEvent, TextDeltaEvent, TextEndEvent, TextStartEvent, ToolCallEvent,
@@ -51,7 +53,7 @@ pub const ADAPTER: &str = "anthropic-messages";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 pub const PATH: &str = "/messages";
 pub const DEFAULT_MAX_TOKENS: u64 = 32_000;
-const MIN_THINKING_BUDGET: u64 = 1_024;
+const MIN_THINKING_BUDGET: i64 = 1_024;
 const DEFAULT_EFFORT: &str = "high";
 const ANTHROPIC_BREAKPOINT_CAP: usize = 4;
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
@@ -755,7 +757,7 @@ impl LanguageProtocol for AnthropicMessagesProtocol {
         Box::pin(async move {
             let (response, observer) =
                 anthropic_threads::execute(request, compiled, executor, timeouts, options).await?;
-            let http_ctx = crate::api::response_http_context(&response);
+            let http_ctx = response.http_context();
             Ok(crate::api::guard_http_stream(
                 request,
                 decode_anthropic_stream(request, response, observer),
@@ -1282,8 +1284,13 @@ fn encode_anthropic_request(request: &Request) -> Result<Map<String, Value>> {
             display,
             block_binding,
         } => AnthropicThinking::Enabled {
-            budget_tokens: budget_tokens
-                .map(|b| fit_thinking_budget(b, Some(max_tokens), MIN_THINKING_BUDGET)),
+            budget_tokens: budget_tokens.map(|b| {
+                fit_thinking_budget(
+                    i64::try_from(b).unwrap_or(i64::MAX),
+                    Some(max_tokens),
+                    MIN_THINKING_BUDGET,
+                ) as u64
+            }),
             display,
             block_binding,
         },
@@ -1610,11 +1617,6 @@ fn tool_file_to_media(uri: Option<&str>, data: Option<&str>, mime: &str) -> Resu
     MediaAsset::from_tool_file(uri, data, mime).ok_or_else(|| {
         AiError::invalid_request("Tool result file item must specify either `uri` or `data`")
     })
-}
-
-fn is_http_url(value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 struct MediaOptions {
@@ -2243,7 +2245,6 @@ fn lower_messages(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodePhase {
     Reading,
-    Complete,
     Done,
 }
 
@@ -2412,15 +2413,8 @@ fn decode_anthropic_stream(
                 if let Some(ev) = pending.pop_front() {
                     return Some((Ok(ev), (sse, state, observer, pending, phase, include_raw)));
                 }
-                match phase {
-                    DecodePhase::Reading => {}
-                    DecodePhase::Complete => {
-                        if let Some(obs) = observer.as_ref() {
-                            obs.complete();
-                        }
-                        return None;
-                    }
-                    DecodePhase::Done => return None,
+                if phase == DecodePhase::Done {
+                    return None;
                 }
                 match sse.next().await {
                     Some(Ok(frame)) => {
@@ -2444,14 +2438,7 @@ fn decode_anthropic_stream(
                             state.step_str(&frame.data)
                         };
                         match step_result {
-                            Ok(events) => {
-                                pending.extend(events);
-                                // `message_stop` ends the reply: stop reading so a connection that
-                                // drops or stalls before the body closes cannot fail it.
-                                if state.saw_message_stop {
-                                    phase = DecodePhase::Complete;
-                                }
-                            }
+                            Ok(events) => pending.extend(events),
                             Err(err) => {
                                 phase = DecodePhase::Done;
                                 return Some((
@@ -2468,7 +2455,14 @@ fn decode_anthropic_stream(
                             (sse, state, observer, pending, phase, include_raw),
                         ));
                     }
-                    None => return None,
+                    None => {
+                        if state.saw_message_stop
+                            && let Some(obs) = observer.as_ref()
+                        {
+                            obs.complete();
+                        }
+                        return None;
+                    }
                 }
             }
         },
@@ -3595,7 +3589,10 @@ fn map_usage(value: &Value, metadata_key: &str, frame: Option<&Value>) -> Option
         });
 
     let total_tokens = sum_tokens(input_tokens, output_tokens);
-    let cost = reported_billing(value, frame);
+    let cost = match frame {
+        Some(frame) => reported_billing(obj, &[value, frame]),
+        None => reported_billing(obj, &[value]),
+    };
     let web_searches = sum_opt_slice(items.iter().map(|it| {
         it.get("server_tool_use")
             .and_then(Value::as_object)
@@ -3812,86 +3809,5 @@ mod tests {
         part.native = Some(titled_native);
         let block = lower_media(&part, &req, None).unwrap();
         assert_eq!(block.get("title"), Some(&json!("")));
-    }
-
-    #[test]
-    fn stops_reading_at_message_stop() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::Poll;
-
-        use bytes::Bytes;
-        use futures_util::FutureExt;
-
-        use crate::error::{AiErrorReason, TransportOperation, TransportType};
-        use crate::provider::Provider;
-
-        let payload = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
-            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-        );
-
-        let model = Provider::builder("anthropic")
-            .api(api())
-            .build()
-            .unwrap()
-            .try_model("claude-sonnet-4-5")
-            .unwrap();
-
-        for include_raw in [false, true] {
-            for stall in [false, true] {
-                let polls = Arc::new(AtomicUsize::new(0));
-                let seen = Arc::clone(&polls);
-                let body = futures_util::stream::poll_fn(move |_cx| {
-                    let step = seen.fetch_add(1, Ordering::SeqCst);
-                    if step == 0 {
-                        return Poll::Ready(Some(Ok(Bytes::from_static(payload.as_bytes()))));
-                    }
-                    if stall {
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Some(Err(AiError::new(
-                        AiErrorReason::Network {
-                            transport: TransportType::Http,
-                            operation: TransportOperation::Read,
-                            url: None,
-                            phase: None,
-                            delivery: None,
-                            recovery: None,
-                        },
-                        "connection reset",
-                    ))))
-                });
-
-                let mut req = Request::prompt(model.clone(), "hi");
-                req.include_raw = include_raw;
-                let response = ExecutedResponse {
-                    url: "https://api.anthropic.test/v1/messages".to_owned(),
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: Box::pin(body),
-                };
-
-                let events: Vec<_> = decode_anthropic_stream(&req, response, None)
-                    .collect::<Vec<_>>()
-                    .now_or_never()
-                    .expect("stream must finish without polling past message_stop")
-                    .into_iter()
-                    .collect::<Result<Vec<_>>>()
-                    .expect("post-message_stop error must not fail the reply");
-
-                assert_eq!(polls.load(Ordering::SeqCst), 1);
-                assert!(
-                    matches!(
-                        events.last(),
-                        Some(StreamEvent::Finish(finish)) if finish.finish.reason == FinishReason::Stop
-                    ),
-                    "expected trailing Finish(Stop), got {events:?}"
-                );
-            }
-        }
     }
 }
