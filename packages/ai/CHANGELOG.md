@@ -37,6 +37,10 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 
 ### Changed
 
+- **Breaking: `ai.collect` moved and `Collected` renamed to `LoopResponse`:** removed `ai.collect` from `@opencode/ai` and `@opencode/ai/effect` with no deprecated alias, and renamed `Collected` to `LoopResponse`. On `@opencode/ai`, `ai.loop(...)` returns `LoopStream` (`AsyncIterable<StreamEvent>` with `.collect(options?)`); use `ai.generate(...)` for single-step calls. On `@opencode/ai/effect`, fold a stream with `StreamEvent.collect` (for example `ai.loop(req).pipe(StreamEvent.collect)`).
+- **Breaking: Unified `*Options` type names:** renamed `CachePolicyObject` to `CacheOptions`, `GenerationAwaitOptions` to `AwaitOptions`, `Poll` to `PollOptions`, and `TimeoutConfig` to `TimeoutOptions`, with no deprecated aliases (`HttpTimeout` and `RequestTimeout` are unchanged).
+- **Breaking: `Model` defaults to `"language"`:** changed `Model<K extends Api.Kind = "language", ...>` so bare `Model` represents a language model, `Model<"image">` / `Model<"video">` / `Model<"speech">` / `Model<"transcription">` / `Model<"embedding">` / `Model<"decision">` specify other kinds, and `Model<Api.Kind>` represents any kind (exported `Api.Kind` from `@opencode/ai` and `@opencode/ai/effect`), matching `opencode-ai::Model`.
+- **Breaking: `Compatibility` and `DecisionCompatibility` renames:** renamed `LanguageModelCompatibility` to `Compatibility` (matching `opencode-ai::Compatibility`) and `DecisionModelCompatibility` to `DecisionCompatibility`, with no deprecated aliases.
 - **Breaking: `Event` suffix on stream event types:** renamed `StepStart`, `TextStart`, `TextDelta`, `TextEnd`, `ReasoningStart`, `ReasoningDelta`, `ReasoningEnd`, `ToolInputStart`, `ToolInputDelta`, `ToolInputEnd`, `ToolInputError`, `ToolCall`, `ToolResult`, `StepFinish`, and `Finish` to `*Event` (`StepStartEvent`, `TextDeltaEvent`, `ToolCallEvent`, `FinishEvent`, etc., with no deprecated aliases) to match `MediaEvent`, `RawEvent`, and `opencode-ai`; runtime `type` literals and `AI.Event.*` schema identifiers are unchanged.
 - **Breaking: `JobStatus` and `HttpMiddleware` renames:** renamed `GenerationStatus` to `JobStatus` (matching `JobOptions` and `opencode-ai::JobStatus`), and renamed `FetchMiddleware` to `HttpMiddleware` on `@opencode/ai` (matching `@opencode/ai/effect` and `opencode-ai::HttpMiddleware`).
 - **Breaking: `GenerationOptionsFields` and `DeprecatedNative` moved to `@opencode/ai/effect`:** removed both from the `@opencode/ai` Promise root; `GenerationOptionsFields` remains on `@opencode/ai/effect`, and `DeprecatedNative` remains there for `Message` schema declaration emit (legacy `providerMetadata` message decoding is unchanged).
@@ -63,6 +67,8 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 
 ### Removed
 
+- **Breaking: Testing entry point:** removed the `@opencode/ai/testing` export (`TestLLM`, `TestAI`, and `compileRequest`), matching `opencode-ai`. Test against a fake HTTP transport via `AI.make({ fetch })` or `AI.layerWith(http)` instead.
+- **Breaking: Per-kind `*Model` type aliases:** removed `LanguageModel`, `ImageModel`, `VideoModel`, `SpeechModel`, `TranscriptionModel`, `EmbeddingModel`, and `DecisionModel` (with no deprecated aliases); use `Model` (or `Model<"language", Options, Compact>`) and `Model<"<kind>">` (or `Model<"<kind>", Options>`). The `*ModelSchema` runtime schemas and experimental `ExtractionModel` are unchanged.
 - **Breaking: Redundant status aliases and internal root types:** removed `ImageStatus`, `VideoStatus`, and `TranscriptionStatus` (use `JobStatus`), and stopped exporting `PromiseRequest` and `AssetRunOptions` from `@opencode/ai`.
 - **Breaking: `ReasoningLevel`:** removed `ReasoningLevel` in favor of `ReasoningEffort` (including on `TextRequest.reasoning`, `TextRequestInput`, `TextInput`, and `LoopInput`); unknown effort strings pass through unclamped on reasoning models, matching `opencode-ai`.
 - **Breaking: Tool input deltas:** removed `ToolInputDelta.input`. Delta events now carry only raw `text` fragments without reparsing accumulated JSON; parsed input remains available on the final `tool-call` event.
@@ -73,6 +79,7 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 
 ### Fixed
 
+- **Bedrock Converse:** explicit cache capabilities are advertised only for supported Claude models, and `cache: false` disables cache points. Application inference profile ARNs can still opt in by declaring a `tools` cache target.
 - **HTTP SSE connection reuse:** drain trailing raw response body bytes in the background (up to 1 s / 64 KiB) after a terminal SSE frame instead of cancelling immediately, so HTTP/1.1 keep-alive connections return to the pool when the final `0\r\n\r\n` chunk arrives late (WebSocket streams and pre-terminal aborts are unchanged).
 - **Anthropic Messages:** fold mid-conversation `Message.tools` updates into top-level `tools` when preceding user, tool, or assistant messages lower to empty content instead of failing with `InvalidRequest`.
 - **Google / Gemini error classification:** classify `429` responses whose `google.rpc.QuotaFailure` violations all carry a `PerMinute` or `PerSecond` `quotaId` (excluding `quotaValue` of `0` and `limit: 0`) as retryable `RateLimit` instead of `QuotaExceeded`, and fall back to `google.rpc.RetryInfo.retryDelay` for `retryAfterMs` when no `Retry-After` or `retry-after-ms` header is present.
