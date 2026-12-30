@@ -1201,6 +1201,7 @@ export type JobImage = {
   progress?: JobProgress
   path: string
   model: string
+  callID?: string
 }
 
 export type JobVideo = {
@@ -1212,6 +1213,7 @@ export type JobVideo = {
   time: JobTime
   progress?: JobProgress
   path: string
+  callID?: string
 }
 
 export type JobCodeMode = {
@@ -5913,7 +5915,9 @@ export type ConfigShellsOutput = Array<ConfigShellOption>
 export type ExperimentalConfigUpdateInput = {
   readonly shell?: string | null | undefined
   readonly agents?: { readonly [x: string]: { readonly model?: string | null } } | undefined
-  readonly experimental?: { readonly mcp_apps?: boolean | null } | undefined
+  readonly experimental?:
+    | { readonly mcp_apps?: boolean | null; readonly remote_gui_plugins?: boolean | null }
+    | undefined
 }
 
 export type ExperimentalConfigUpdateOutput = void

@@ -2397,6 +2397,7 @@ declare module "opencode:plugin" {
     progress?: JobProgress
     path: string
     model: string
+    callID?: string
   }
 
   export type JobInfo = JobShell | JobSubagent | JobImage | JobVideo | JobCodeMode
@@ -2452,6 +2453,7 @@ declare module "opencode:plugin" {
     time: JobTime
     progress?: JobProgress
     path: string
+    callID?: string
   }
 
   export type LocationPublicInfo = {
@@ -5106,6 +5108,7 @@ declare module "opencode:plugin" {
           }>
           experimental?: {
             mcp_apps?: boolean | null
+            remote_gui_plugins?: boolean | null
           }
         }) => Promise<void>
       }
